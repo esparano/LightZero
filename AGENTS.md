@@ -20,6 +20,7 @@
 - **Shared Experiments Registry & Resource Balancer Coordination (`/home/evan/LightZero/data_sez/experiments_registry.md`):**
   - Before starting, stopping, pausing, or reallocating GPU/CPU resources for any training run, **always read `/home/evan/LightZero/data_sez/experiments_registry.md`** and follow its **Resource Balancer Protocol** (`RUNNING`, `PENDING_LAUNCH`, `LOCKED`, `PAUSED`, `STOPPED`, `COMPLETED`). Never auto-restart `PAUSED`, `STOPPED`, or `COMPLETED` runs, and preserve GPU/CPU headroom when a run is marked `PENDING_LAUNCH`.
   - After launching, stopping, pausing, planning, or rebalancing any run, update its row in the registry and append a 1-line timestamped entry to the **Cross-Conversation Handoff Log**.
+  - **Status & Resource Balancer Check-Ins:** Always include each run's **latest Elo rating (and peak Elo)** from `log/elo_evaluator/` (`elo_iter/rating`) alongside its **latest eval** (`evaluator_iter/eval_episode_return_mean`) in every monitoring or status summary.
 - **Rebuilding C++ / Cython MCTS (`ctree`) extensions:**
   Whenever you edit any `.cpp`, `.h`, or `.pyx` file under `lzero/mcts/ctree/`, you **must** recompile before running tests or training:
   ```bash
