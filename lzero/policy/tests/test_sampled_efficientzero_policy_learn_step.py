@@ -697,3 +697,71 @@ class TestSampledEfficientZeroPolicyLearn:
             torch.backends.cudnn.allow_tf32 = prev_tf32_cudnn
             torch.backends.cudnn.deterministic = prev_det
             torch.backends.cudnn.benchmark = prev_bench
+
+    def test_bug2_policy_entropy_loss_accumulates_masked_across_all_unroll_steps(self):
+        """Regression test for BUG-2:
+        1. Masked policy_entropy_loss accumulates across u=0..num_unroll_steps (including root u=0).
+        2. Logged policy_entropy and target_policy_entropy equal the exact valid-step mean
+           (not step-last / (num_unroll_steps + 1)).
+        """
+        cfg = _make_test_policy_and_buffer_cfg(grid_h=2, grid_w=2, channels=4, num_sampled_actions=4)
+        cfg.num_unroll_steps = 3
+        cfg.batch_size = 2
+        cfg.ssl_loss_weight = 0.0
+        cfg.policy_loss_weight = 0.0
+        cfg.value_loss_weight = 0.0
+        cfg.reward_loss_weight = 0.0
+        cfg.policy_entropy_weight = 1.0
+        policy = SampledEfficientZeroPolicy(cfg)
+        policy._init_learn()
+
+        B, U = 2, 4  # num_unroll_steps + 1
+        K = 4
+        obs = torch.randn(B, 4 * U, 2, 2)
+        actions = torch.zeros(B, 3, dtype=torch.long)
+        sampled_actions = torch.tensor(
+            [[[0, 1, 2, 3]] * U, [[0, 1, 2, 3]] * U], dtype=torch.long
+        ).unsqueeze(-1)
+        # Row 0 valid for u=0,1,2,3; row 1 valid ONLY for u=0,1 (masked at u=2,3!)
+        custom_mask = torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+        target_policy = torch.full((B, U, K), 0.25, dtype=torch.float32)
+        target_vp = torch.zeros(B, U)
+        target_v = torch.zeros(B, U)
+        weights = torch.ones(B)
+
+        # Compute exact expected masked entropy sum and mean with deterministic forward pass
+        policy._learn_model.eval()
+        obs_root = obs[:, :4]
+        with torch.no_grad():
+            out = policy._learn_model.initial_inference(obs_root)
+            latent, rh = out.latent_state, out.reward_hidden_state
+            step_entropies = []
+            lsm = torch.log_softmax(out.policy_logits, dim=-1)
+            step_entropies.append(-(lsm.exp() * lsm).sum(-1))
+            for k in range(3):
+                out = policy._learn_model.recurrent_inference(latent, rh, actions[:, k])
+                latent, rh = out.latent_state, out.reward_hidden_state
+                lsm = torch.log_softmax(out.policy_logits, dim=-1)
+                step_entropies.append(-(lsm.exp() * lsm).sum(-1))
+
+        # Run _compute_learn_loss_disc directly in eval mode for exact deterministic check
+        res = policy._compute_learn_loss_disc(
+            obs_root, obs[:, 4:], actions, custom_mask, target_vp, target_v, target_policy, weights, sampled_actions
+        )
+        weighted_total_loss, total_loss, _, logged_ent, logged_tpe = res[:5]
+
+        # Expected per-row loss = -sum_{u=0..3} H(p_u) * mask[b, u]
+        expected_row_loss = torch.zeros(B)
+        valid_ents = []
+        for u in range(U):
+            expected_row_loss = expected_row_loss - step_entropies[u] * custom_mask[:, u]
+            for b in range(B):
+                if custom_mask[b, u] > 0:
+                    valid_ents.append(step_entropies[u][b].item())
+
+        assert np.isclose(total_loss.item(), expected_row_loss.mean().item(), atol=1e-5)
+        assert np.isclose(weighted_total_loss.item(), expected_row_loss.mean().item(), atol=1e-5)
+        assert np.isclose(logged_ent.item(), float(np.mean(valid_ents)), atol=1e-5)
+        # Note: BUG-2 logged ~1/4 of true entropy (~0.7 instead of ~2.83)!
+        assert logged_ent.item() > 1.5
+

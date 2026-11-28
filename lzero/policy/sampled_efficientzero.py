@@ -485,13 +485,22 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
 
         value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
         policy_loss = torch.zeros(self._cfg.batch_size, device=device)
+        policy_entropy_loss = torch.zeros(self._cfg.batch_size, device=device)
+        policy_entropy_sum = torch.zeros((), device=device)
+        target_policy_entropy_sum = torch.zeros((), device=device)
+        valid_policy_step_count = torch.zeros((), device=device)
 
         root_policy_action0_prob = torch.softmax(policy_logits.detach(), dim=-1)[:, 0].mean()
-        policy_loss, policy_entropy, policy_entropy_loss, target_policy_entropy, target_sampled_actions = (
+        policy_loss, step_policy_entropy, step_policy_entropy_loss, step_target_policy_entropy, target_sampled_actions = (
             self._calculate_policy_loss_disc(
                 policy_loss, policy_logits, target_policy, mask_batch, child_sampled_actions_batch, unroll_step=0
             )
         )
+        step_valid_count = (mask_batch[:, 0] != 0).to(policy_loss.dtype).sum()
+        policy_entropy_loss = policy_entropy_loss + step_policy_entropy_loss
+        policy_entropy_sum = policy_entropy_sum + step_policy_entropy.detach() * step_valid_count
+        target_policy_entropy_sum = target_policy_entropy_sum + step_target_policy_entropy.detach() * step_valid_count
+        valid_policy_step_count = valid_policy_step_count + step_valid_count
 
         value_prefix_loss = torch.zeros(self._cfg.batch_size, device=device)
         consistency_loss = torch.zeros(self._cfg.batch_size, device=device)
@@ -531,7 +540,7 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
                 temp_loss = negative_cosine_similarity(dynamic_proj, observation_proj) * mask_batch[:, step_k]
                 consistency_loss = consistency_loss + temp_loss
 
-            policy_loss, policy_entropy, policy_entropy_loss, target_policy_entropy, target_sampled_actions = (
+            policy_loss, step_policy_entropy, step_policy_entropy_loss, step_target_policy_entropy, target_sampled_actions = (
                 self._calculate_policy_loss_disc(
                     policy_loss,
                     policy_logits,
@@ -541,6 +550,11 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
                     unroll_step=step_k + 1,
                 )
             )
+            step_valid_count = (mask_batch[:, step_k + 1] != 0).to(policy_loss.dtype).sum()
+            policy_entropy_loss = policy_entropy_loss + step_policy_entropy_loss
+            policy_entropy_sum = policy_entropy_sum + step_policy_entropy.detach() * step_valid_count
+            target_policy_entropy_sum = target_policy_entropy_sum + step_target_policy_entropy.detach() * step_valid_count
+            valid_policy_step_count = valid_policy_step_count + step_valid_count
 
             value_loss = value_loss + cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
             value_prefix_loss = value_prefix_loss + cross_entropy_loss(
@@ -562,6 +576,8 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
                         value.detach()
                     ).mean()
 
+        policy_entropy = policy_entropy_sum / valid_policy_step_count.clamp_min(1.0)
+        target_policy_entropy = target_policy_entropy_sum / valid_policy_step_count.clamp_min(1.0)
         loss = (
             self._cfg.ssl_loss_weight * consistency_loss
             + self._cfg.policy_loss_weight * policy_loss
@@ -781,8 +797,8 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
                 'weighted_total_loss': weighted_total_loss_v,
                 'total_loss': total_loss_v,
                 'policy_loss': policy_loss_v,
-                'policy_entropy': policy_entropy_v / (self._cfg.num_unroll_steps + 1),
-                'target_policy_entropy': target_policy_entropy_v / (self._cfg.num_unroll_steps + 1),
+                'policy_entropy': policy_entropy_v,
+                'target_policy_entropy': target_policy_entropy_v,
                 'value_prefix_loss': value_prefix_loss_v,
                 'value_loss': value_loss_v,
                 'consistency_loss': consistency_loss_v / self._cfg.num_unroll_steps,
@@ -836,20 +852,31 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
 
         policy_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
+        policy_entropy_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
+        policy_entropy_sum = torch.zeros((), device=self._cfg.device)
+        target_policy_entropy_sum = torch.zeros((), device=self._cfg.device)
+        valid_policy_step_count = torch.zeros((), device=self._cfg.device)
         # ==============================================================
         # sampled related core code: calculate policy loss, typically cross_entropy_loss
         # ==============================================================
         if self._cfg.model.continuous_action_space:
             """continuous action space"""
-            policy_loss, policy_entropy, policy_entropy_loss, target_policy_entropy, target_sampled_actions, mu, sigma = self._calculate_policy_loss_cont(
+            policy_loss, step_policy_entropy, step_policy_entropy_loss, step_target_policy_entropy, target_sampled_actions, mu, sigma = self._calculate_policy_loss_cont(
                 policy_loss, policy_logits, target_policy, mask_batch, child_sampled_actions_batch, unroll_step=0
             )
         else:
             """discrete action space"""
             root_policy_action0_prob = torch.softmax(policy_logits.detach(), dim=-1)[:, 0].mean()
-            policy_loss, policy_entropy, policy_entropy_loss, target_policy_entropy, target_sampled_actions = self._calculate_policy_loss_disc(
+            policy_loss, step_policy_entropy, step_policy_entropy_loss, step_target_policy_entropy, target_sampled_actions = self._calculate_policy_loss_disc(
                 policy_loss, policy_logits, target_policy, mask_batch, child_sampled_actions_batch, unroll_step=0
             )
+        step_valid_count = (mask_batch[:, 0] != 0).to(policy_loss.dtype).sum()
+        policy_entropy_loss = policy_entropy_loss + step_policy_entropy_loss
+        policy_entropy_sum = policy_entropy_sum + step_policy_entropy.detach() * step_valid_count
+        target_policy_entropy_sum = target_policy_entropy_sum + torch.as_tensor(
+            step_target_policy_entropy, device=self._cfg.device, dtype=policy_loss.dtype
+        ).detach() * step_valid_count
+        valid_policy_step_count = valid_policy_step_count + step_valid_count
 
         value_prefix_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
         consistency_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
@@ -912,7 +939,7 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             # ==============================================================
             if self._cfg.model.continuous_action_space:
                 """continuous action space"""
-                policy_loss, policy_entropy, policy_entropy_loss, target_policy_entropy, target_sampled_actions, mu, sigma = self._calculate_policy_loss_cont(
+                policy_loss, step_policy_entropy, step_policy_entropy_loss, step_target_policy_entropy, target_sampled_actions, mu, sigma = self._calculate_policy_loss_cont(
                     policy_loss,
                     policy_logits,
                     target_policy,
@@ -922,7 +949,7 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
                 )
             else:
                 """discrete action space"""
-                policy_loss, policy_entropy, policy_entropy_loss, target_policy_entropy, target_sampled_actions = self._calculate_policy_loss_disc(
+                policy_loss, step_policy_entropy, step_policy_entropy_loss, step_target_policy_entropy, target_sampled_actions = self._calculate_policy_loss_disc(
                     policy_loss,
                     policy_logits,
                     target_policy,
@@ -930,6 +957,13 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
                     child_sampled_actions_batch,
                     unroll_step=step_k + 1
                 )
+            step_valid_count = (mask_batch[:, step_k + 1] != 0).to(policy_loss.dtype).sum()
+            policy_entropy_loss = policy_entropy_loss + step_policy_entropy_loss
+            policy_entropy_sum = policy_entropy_sum + step_policy_entropy.detach() * step_valid_count
+            target_policy_entropy_sum = target_policy_entropy_sum + torch.as_tensor(
+                step_target_policy_entropy, device=self._cfg.device, dtype=policy_loss.dtype
+            ).detach() * step_valid_count
+            valid_policy_step_count = valid_policy_step_count + step_valid_count
 
             value_loss += cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
             value_prefix_loss += cross_entropy_loss(value_prefix, target_value_prefix_categorical[:, step_k])
@@ -954,6 +988,8 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         # the core learn model update step.
         # ==============================================================
         # weighted loss with masks (some invalid states which are out of trajectory.)
+        policy_entropy = policy_entropy_sum / valid_policy_step_count.clamp_min(1.0)
+        target_policy_entropy = target_policy_entropy_sum / valid_policy_step_count.clamp_min(1.0)
         loss = (
                 self._cfg.ssl_loss_weight * consistency_loss + self._cfg.policy_loss_weight * policy_loss +
                 self._cfg.value_loss_weight * value_loss + self._cfg.reward_loss_weight * value_prefix_loss +
@@ -1065,8 +1101,8 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             'weighted_total_loss': weighted_total_loss_v,
             'total_loss': total_loss_v,
             'policy_loss': policy_loss_v,
-            'policy_entropy': policy_entropy_v / (self._cfg.num_unroll_steps + 1),
-            'target_policy_entropy': target_policy_entropy_v / (self._cfg.num_unroll_steps + 1),
+            'policy_entropy': policy_entropy_v,
+            'target_policy_entropy': target_policy_entropy_v,
             'value_prefix_loss': value_prefix_loss_v,
             'value_loss': value_loss_v,
             'consistency_loss': consistency_loss_v / self._cfg.num_unroll_steps,
@@ -1171,8 +1207,15 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         # num_of_sampled_actions, action_dim) e.g. (4, 6, 20, 2) ->  (4, 20, 2)
         target_sampled_actions = child_sampled_actions_batch[:, unroll_step]
 
-        policy_entropy = dist.entropy().mean()
-        policy_entropy_loss = -dist.entropy()
+        step_mask = (mask_batch[:, unroll_step] != 0).to(policy_loss.dtype)
+        valid_count = step_mask.sum()
+        entropy = dist.entropy()
+        policy_entropy = torch.where(
+            valid_count > 0,
+            (entropy * step_mask).sum() / valid_count.clamp_min(1.0),
+            torch.zeros((), device=entropy.device, dtype=entropy.dtype),
+        )
+        policy_entropy_loss = -entropy * mask_batch[:, unroll_step]
 
         # Project the sampled-based improved policy back onto the space of representable policies. calculate KL
         # loss (batch_size, num_of_sampled_actions) -> (4,20) target_normalized_visit_count is
@@ -1278,8 +1321,12 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         target_sampled_actions = child_sampled_actions_batch[:, unroll_step]
 
         entropy = -(prob * log_prob_all).sum(-1)
-        policy_entropy = entropy.mean()
-        policy_entropy_loss = -entropy
+        policy_entropy = torch.where(
+            valid_count > 0,
+            (entropy * step_mask).sum() / valid_count.clamp_min(1.0),
+            torch.zeros((), device=entropy.device, dtype=entropy.dtype),
+        )
+        policy_entropy_loss = -entropy * mask_batch[:, unroll_step]
 
         # Project the sampled-based improved policy back onto the space of representable policies. calculate KL
         # loss (batch_size, num_of_sampled_actions) -> (4,20) target_normalized_visit_count is
