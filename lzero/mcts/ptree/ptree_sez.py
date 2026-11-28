@@ -222,14 +222,16 @@ class Node:
         total_unsigned_q = 0.0
         total_visits = 0
         parent_value_prefix = self.value_prefix
+        players = 2 if self.to_play in (1, 2) else 1
         for a in self.legal_actions:
             child = self.get_child(a)
             if child.visit_count > 0:
                 true_reward = child.value_prefix - parent_value_prefix
                 if self.is_reset == 1:
                     true_reward = child.value_prefix
-                # TODO(pu): only one step bootstrap?
-                q_of_s_a = true_reward + discount_factor * child.value
+                # Match compute_ucb_score minimax perspective for two-player games.
+                child_val = -child.value if players == 2 else child.value
+                q_of_s_a = true_reward + discount_factor * child_val
                 total_unsigned_q += q_of_s_a
                 total_visits += 1
         if is_root and total_visits > 0:
@@ -747,7 +749,7 @@ def batch_traverse(
 
             mean_q = node.compute_mean_q(is_root, parent_q, discount_factor)
             is_root = 0
-            parent_q = mean_q
+            parent_q = -mean_q if players == 2 else mean_q
 
             # select action according to the pUCT rule
             action = select_child(
@@ -815,10 +817,11 @@ def backpropagate(
                 is_reset = parent.is_reset
 
             true_reward = node.value_prefix - parent_value_prefix
-            min_max_stats.update(true_reward + discount_factor * node.value)
-
             if is_reset == 1:
                 true_reward = node.value_prefix
+
+            if i >= 1:
+                min_max_stats.update(true_reward + discount_factor * node.value)
 
             bootstrap_value = true_reward + discount_factor * bootstrap_value
 
@@ -846,7 +849,8 @@ def backpropagate(
             if is_reset == 1:
                 true_reward = node.value_prefix
 
-            min_max_stats.update(true_reward + discount_factor * -node.value)
+            if i >= 1:
+                min_max_stats.update(true_reward + discount_factor * -node.value)
 
             # true_reward is in the perspective of current player of node
             bootstrap_value = (

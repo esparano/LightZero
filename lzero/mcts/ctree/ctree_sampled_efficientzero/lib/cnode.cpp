@@ -491,6 +491,7 @@ namespace tree
         float total_unsigned_q = 0.0;
         int total_visits = 0;
         float parent_value_prefix = this->value_prefix;
+        const int players = (this->to_play == 1 || this->to_play == 2) ? 2 : 1;
         for (const auto &a : this->legal_actions)
         {
             CNode *child = this->get_child(a);
@@ -501,7 +502,9 @@ namespace tree
                 {
                     true_reward = child->value_prefix;
                 }
-                float qsa = true_reward + discount_factor * child->value();
+                // Match cucb_score minimax perspective for two-player games.
+                float child_val = (players == 2) ? -child->value() : child->value();
+                float qsa = true_reward + discount_factor * child_val;
                 total_unsigned_q += qsa;
                 total_visits += 1;
             }
@@ -868,13 +871,12 @@ namespace tree
             - discount_factor: the discount factor of reward.
             - players: the number of players.
         */
-        std::stack<CNode *> node_stack;
-        node_stack.push(root);
-        float parent_value_prefix = 0.0;
-        int is_reset = 0;
-        while (node_stack.size() > 0)
+        std::stack<std::pair<CNode *, int> > node_stack;
+        node_stack.push(std::make_pair(root, 0));
+        while (!node_stack.empty())
         {
-            CNode *node = node_stack.top();
+            CNode *node = node_stack.top().first;
+            int parent_is_reset = node_stack.top().second;
             node_stack.pop();
 
             if (node != root)
@@ -884,7 +886,7 @@ namespace tree
                 // true_reward = node.value_prefix - (- parent_value_prefix)
                 float true_reward = node->value_prefix - node->parent_value_prefix;
 
-                if (is_reset == 1)
+                if (parent_is_reset == 1)
                 {
                     true_reward = node->value_prefix;
                 }
@@ -898,17 +900,15 @@ namespace tree
                 min_max_stats.update(qsa);
             }
 
-            for (auto a : node->legal_actions)
+            for (const auto &a : node->legal_actions)
             {
                 CNode *child = node->get_child(a);
                 if (child->expanded())
                 {
                     child->parent_value_prefix = node->value_prefix;
-                    node_stack.push(child);
+                    node_stack.push(std::make_pair(child, node->is_reset));
                 }
             }
-
-            is_reset = node->is_reset;
         }
     }
 
@@ -946,12 +946,14 @@ namespace tree
                 }
 
                 float true_reward = node->value_prefix - parent_value_prefix;
-                min_max_stats.update(true_reward + discount_factor * node->value());
-
                 if (is_reset == 1)
                 {
                     // parent is reset.
                     true_reward = node->value_prefix;
+                }
+                if (i >= 1)
+                {
+                    min_max_stats.update(true_reward + discount_factor * node->value());
                 }
 
                 bootstrap_value = true_reward + discount_factor * bootstrap_value;
@@ -983,13 +985,15 @@ namespace tree
                 // NOTE: in self-play-mode, value_prefix is not calculated according to the perspective of current player of node,
                 // but treated as 1 player, just for obtaining the true reward in the perspective of current player of node.
                 float true_reward = node->value_prefix - parent_value_prefix;
-
-                min_max_stats.update(true_reward + discount_factor * node->value());
-
                 if (is_reset == 1)
                 {
                     // parent is reset.
                     true_reward = node->value_prefix;
+                }
+                if (i >= 1)
+                {
+                    // Match cucb_score / cupdate_tree_q parent-perspective edge Q-value.
+                    min_max_stats.update(true_reward + discount_factor * (-node->value()));
                 }
                 if (node->to_play == to_play)
                     bootstrap_value = -true_reward + discount_factor * bootstrap_value;
@@ -1314,7 +1318,7 @@ namespace tree
             {
                 float mean_q = node->compute_mean_q(is_root, parent_q, discount_factor);
                 is_root = 0;
-                parent_q = mean_q;
+                parent_q = (players == 2) ? -mean_q : mean_q;
 
                 CAction action = cselect_child(node, min_max_stats_lst->stats_lst[i], pb_c_base, pb_c_init, discount_factor, mean_q, players, continuous_action_space);
                 if (players > 1)
