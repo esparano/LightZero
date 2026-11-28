@@ -283,12 +283,13 @@ class EfficientZeroGameBuffer(MuZeroGameBuffer):
 
             value_list = value_list * np.array(value_mask)
             value_list = value_list.tolist()
-            horizon_id, value_index = 0, 0
+            value_index = 0
             for game_segment_len_non_re, reward_list, state_index, to_play_list in zip(game_segment_lens, rewards_list,
                                                                                        pos_in_game_segment_list,
                                                                                        to_play_segment):
                 target_values = []
                 target_value_prefixs = []
+                horizon_id = 0
                 value_prefix = 0.0
                 for current_index in range(state_index, state_index + self._cfg.num_unroll_steps + 1):
                     bootstrap_index = current_index + td_steps_list[value_index]

@@ -631,11 +631,11 @@ class SampledEfficientZeroGameBuffer(EfficientZeroGameBuffer):
             tv_rows = []
             vp_rows = []
 
-            horizon_id = 0
             value_index = 0
             for game_segment_len_non_re, reward_list, state_index, to_play_list in zip(
                 game_segment_lens, rewards_list, pos_in_game_segment_list, to_play_segment
             ):
+                horizon_id = 0
                 r_len = len(reward_list)
 
                 # Compute exact upper bound touched by any unroll step in this segment.

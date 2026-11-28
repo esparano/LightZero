@@ -198,13 +198,13 @@ def _reference_compute_target_reward_value(
         ]
 
     batch_value_prefixs, batch_target_values = [], []
-    horizon_id = 0
     value_index = 0
     for seg_len, reward_list, state_index, to_play_list in zip(
         game_segment_lens, rewards_list, pos_in_game_segment_list, to_play_segment
     ):
         target_values = []
         target_value_prefixs = []
+        horizon_id = 0
         value_prefix = 0.0
         for current_index in range(state_index, state_index + num_unroll_steps + 1):
             bootstrap_index = current_index + int(td_steps_list[value_index])
@@ -391,6 +391,70 @@ def test_sez_compute_target_reward_value_matches_reference(scenario, reward_as_a
 
     np.testing.assert_allclose(vp_opt, vp_ref, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(tv_opt, tv_ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.unittest
+def test_bug1_value_prefix_horizon_id_resets_per_batch_item():
+    """Regression test for BUG-1: value_prefix targets must reset horizon_id per batch row
+    and never depend on row position in the batch even when (num_unroll_steps + 1) % lstm_horizon_len != 0.
+    """
+    import torch
+
+    cfg = EasyDict(
+        dict(
+            batch_size=5,
+            priority_prob_alpha=0.6,
+            priority_prob_beta=0.4,
+            replay_buffer_size=100,
+            env_type='board_games',
+            use_priority=False,
+            action_type='varied_action_space',
+            game_segment_length=10,
+            num_unroll_steps=5,
+            td_steps=10,
+            lstm_horizon_len=5,  # unroll_stride=6 does NOT divide 5
+            discount_factor=0.99,
+            use_root_value=False,
+            mini_infer_size=8,
+            device='cpu',
+            model=dict(
+                model_type='mlp',
+                observation_shape=4,
+                frame_stack_num=1,
+                categorical_distribution=False,
+                continuous_action_space=False,
+                action_space_size=5,
+                num_of_sampled_actions=3,
+                value_support_range=(-10, 10, 1),
+                reward_support_range=(-10, 10, 1),
+            ),
+        )
+    )
+    buf = SampledEfficientZeroGameBuffer(cfg)
+    # 5 identical terminal-step rows (state_index = T - 1 = 3, r[3] = +1.0)
+    B = 5
+    stride = 6
+    context = [
+        [[np.zeros((4,), dtype=np.float32)] for _ in range(B * stride)],
+        [0] * (B * stride),
+        [3] * B,
+        [[0.0, 0.0, 0.0, 1.0] for _ in range(B)],
+        [4] * B,
+        [10] * (B * stride),
+        [[np.ones(5, dtype=np.int8) for _ in range(4)] for _ in range(B)],
+        [[1, 2, 1, 2] for _ in range(B)],
+    ]
+
+    class _NoCallModel:
+        training = False
+
+        def initial_inference(self, obs):
+            raise AssertionError('should not be called when value_mask is all zeros')
+
+    vp, _ = buf._compute_target_reward_value(context, _NoCallModel())
+    # Every row (b = 0..4) must produce identical [1, 1, 1, 1, 1, 0] (reset at k=5 only)
+    expected = np.tile(np.array([[1.0, 1.0, 1.0, 1.0, 1.0, 0.0]]), (B, 1))
+    np.testing.assert_allclose(vp, expected, atol=1e-12)
 
 
 @pytest.mark.unittest
