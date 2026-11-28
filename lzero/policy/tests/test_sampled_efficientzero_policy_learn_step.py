@@ -346,25 +346,28 @@ class TestSampledEfficientZeroPolicyLearn:
             torch.zeros(B), logits_vec, target_policy, mask_batch, actions_3d, unroll_step=0
         )
 
-        # Reference scalar-loop calculation
-        prob_ref = torch.softmax(logits_ref, dim=-1)
+        # Reference scalar-loop calculation in exact log_softmax space (0 * log(0) = 0, dummy slots masked)
+        log_prob_ref = torch.log_softmax(logits_ref, dim=-1)
         tnvc = target_policy[:, 0]
-        tnvc_masked = torch.index_select(tnvc, 0, torch.nonzero(mask_batch[:, 0]).squeeze(-1))
-        tpe_ref = -((tnvc_masked + 1e-6) * (tnvc_masked + 1e-6).log()).sum(-1).mean()
         tsa = actions_3d[:, 0]
+        valid_ref = (tsa.reshape(B, K) >= 0).float()
+        tp_ref = tnvc.clamp_min(0.0) * valid_ref
+        pos_ref = tp_ref > 0
+        tlp_ref = torch.where(pos_ref, torch.log(tp_ref.clamp_min(1e-12)), torch.zeros_like(tp_ref))
+        tnvc_masked_rows = torch.nonzero(mask_batch[:, 0]).squeeze(-1)
+        tpe_ref = -(tp_ref[tnvc_masked_rows] * tlp_ref[tnvc_masked_rows]).sum(-1).mean()
         log_probs_ref = []
         for k in range(K):
             ai = tsa[:, k].reshape(-1).long()
             iv = (ai >= 0).float()
             si = torch.where(ai < 0, torch.zeros_like(ai), ai)
-            rp = prob_ref.gather(-1, si.unsqueeze(-1)).squeeze(-1)
-            log_probs_ref.append(torch.log(rp + 1e-6) * iv)
+            lp = log_prob_ref.gather(-1, si.unsqueeze(-1)).squeeze(-1)
+            log_probs_ref.append(lp * iv)
         log_probs_ref = torch.stack(log_probs_ref, dim=-1)
-        tlogp = torch.log(tnvc + 1e-6)
         if policy_loss_type == "KL":
-            loss_ref = (torch.exp(tlogp.detach()) * (tlogp.detach() - log_probs_ref)).sum(-1) * mask_batch[:, 0]
+            loss_ref = (tp_ref.detach() * (tlp_ref.detach() - log_probs_ref)).sum(-1) * mask_batch[:, 0]
         else:
-            loss_ref = -torch.sum(torch.exp(tlogp.detach()) * log_probs_ref, 1) * mask_batch[:, 0]
+            loss_ref = -torch.sum(tp_ref.detach() * log_probs_ref, 1) * mask_batch[:, 0]
 
         assert torch.allclose(loss_vec, loss_ref, atol=1e-6)
         assert torch.allclose(tpe_vec, tpe_ref, atol=1e-6)
@@ -764,4 +767,74 @@ class TestSampledEfficientZeroPolicyLearn:
         assert np.isclose(logged_ent.item(), float(np.mean(valid_ents)), atol=1e-5)
         # Note: BUG-2 logged ~1/4 of true entropy (~0.7 instead of ~2.83)!
         assert logged_ent.item() > 1.5
+
+    @pytest.mark.parametrize("policy_loss_type", ["cross_entropy", "KL"])
+    def test_bug3_policy_loss_disc_preserves_gradient_at_extreme_negative_logits(self, policy_loss_type):
+        """Regression test for BUG-3:
+        1. Under large logit gaps (e.g. -20 or -100), exact log_softmax preserves 100% of the
+           analytical gradient (-target_p * (1 - q)) without log(p + 1e-6) vanishing.
+        2. Zero-target actions and -1 dummy slots contribute exact 0.0 gradient and 0.0 bias.
+        """
+        cfg = _make_test_policy_and_buffer_cfg(grid_h=2, grid_w=2, channels=4, num_sampled_actions=4)
+        cfg.policy_loss_type = policy_loss_type
+        cfg.normalize_prob_of_sampled_actions = False
+        policy = SampledEfficientZeroPolicy(cfg)
+        policy._init_learn()
+
+        B, A = 2, cfg.model.action_space_size
+        logits = torch.zeros(B, A, dtype=torch.float32)
+        logits[0, 0] = 0.0
+        logits[0, 1] = -20.0   # p ≈ 2e-9 << 1e-6
+        logits[0, 2] = -10.0   # zero-target sampled action
+        logits[1, 0] = 0.0
+        logits[1, 1] = -100.0  # p underflows to 0.0 in fp32
+        logits.requires_grad_(True)
+
+        target_policy = torch.tensor(
+            [[[0.0, 1.0, 0.0, 0.0]], [[0.2, 0.8, 0.0, 0.0]]],
+            dtype=torch.float32,
+        )
+        mask_batch = torch.ones(B, 1, dtype=torch.float32)
+        actions = torch.tensor([[[0, 1, 2, -1]], [[0, 1, -1, -1]]], dtype=torch.long).unsqueeze(-1)
+
+        loss, _, _, tpe, _ = policy._calculate_policy_loss_disc(
+            torch.zeros(B), logits, target_policy, mask_batch, actions, unroll_step=0
+        )
+        assert torch.isfinite(loss).all()
+        loss.sum().backward()
+
+        probs = torch.softmax(logits.detach(), dim=-1)
+        assert np.isclose(logits.grad[0, 1].item(), -(1.0 - probs[0, 1].item()), atol=1e-5)
+        assert np.isclose(logits.grad[0, 2].item(), probs[0, 2].item(), atol=1e-7)
+        assert np.isclose(logits.grad[1, 1].item(), -0.8, atol=1e-5)
+        expected_tpe = 0.5 * (0.0 + (-(0.2 * np.log(0.2) + 0.8 * np.log(0.8))))
+        assert np.isclose(tpe.item(), expected_tpe, atol=1e-5)
+
+    def test_bug3_normalize_prob_of_sampled_actions_in_log_space(self):
+        """Verify normalize_prob_of_sampled_actions=True stays finite in log-space at logits <= -100."""
+        cfg = _make_test_policy_and_buffer_cfg(grid_h=2, grid_w=2, channels=4, num_sampled_actions=4)
+        cfg.policy_loss_type = "cross_entropy"
+        cfg.normalize_prob_of_sampled_actions = True
+        policy = SampledEfficientZeroPolicy(cfg)
+        policy._init_learn()
+
+        B, A = 1, cfg.model.action_space_size
+        logits = torch.zeros(B, A, dtype=torch.float32)
+        logits[0, 0] = 0.0
+        logits[0, 1] = -100.0
+        logits[0, 2] = -102.0
+        logits.requires_grad_(True)
+
+        target_policy = torch.tensor([[[0.25, 0.75, 0.0, 0.0]]], dtype=torch.float32)
+        mask_batch = torch.ones(B, 1, dtype=torch.float32)
+        actions = torch.tensor([[[1, 2, -1, -1]]], dtype=torch.long).unsqueeze(-1)
+
+        loss, _, _, _, _ = policy._calculate_policy_loss_disc(
+            torch.zeros(B), logits, target_policy, mask_batch, actions, unroll_step=0
+        )
+        assert torch.isfinite(loss).all()
+        loss.sum().backward()
+        assert torch.isfinite(logits.grad).all()
+        assert logits.grad[0, 1].item() < -0.24
+        assert logits.grad[0, 2].item() < -0.74
 

@@ -1303,22 +1303,37 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         # take the init hypothetical step k=unroll_step
         target_normalized_visit_count = target_policy[:, unroll_step]
 
+        # shape: (batch_size, num_unroll_steps, num_of_sampled_actions, action_dim) -> (batch_size,
+        # num_of_sampled_actions, action_dim) e.g. (4, 6, 20, 2) ->  (4, 20, 2)
+        target_sampled_actions = child_sampled_actions_batch[:, unroll_step]
+
+        # Vectorized gather over all K sampled actions:
+        # ptree produces (batch_size, K) while ctree produces (batch_size, K, 1).
+        action_indices = target_sampled_actions.reshape(policy_logits.size(0), -1).long()
+        valid_bool = action_indices >= 0
+        is_valid = valid_bool.to(prob.dtype)
+        # Redirect dummy actions (-1) to index 0 to avoid CUDA index-out-of-bounds.
+        safe_indices = action_indices.clamp_min(0)
+
+        # Mask out dummy (-1) slots and clamp to >=0 so zero-visit / dummy slots never leak weight.
+        target_probs = target_normalized_visit_count.detach().clamp_min(0.0) * is_valid
+        positive_target = target_probs > 0
+        safe_target_log_probs = torch.where(
+            positive_target,
+            torch.log(target_probs.clamp_min(1e-12)),
+            torch.zeros_like(target_probs),
+        )
+
         # Note: The target_policy_entropy is just for debugging.
         # Compute masked mean without torch.nonzero() to avoid mid-unroll GPU->CPU syncs.
         step_mask = (mask_batch[:, unroll_step] != 0).to(target_normalized_visit_count.dtype)
-        row_target_entropy = -(
-            (target_normalized_visit_count + 1e-6) * (target_normalized_visit_count + 1e-6).log()
-        ).sum(-1)
+        row_target_entropy = -(target_probs * safe_target_log_probs).sum(-1)
         valid_count = step_mask.sum()
         target_policy_entropy = torch.where(
             valid_count > 0,
             (row_target_entropy * step_mask).sum() / valid_count.clamp_min(1.0),
             torch.zeros((), device=target_normalized_visit_count.device, dtype=target_normalized_visit_count.dtype),
         )
-
-        # shape: (batch_size, num_unroll_steps, num_of_sampled_actions, action_dim) -> (batch_size,
-        # num_of_sampled_actions, action_dim) e.g. (4, 6, 20, 2) ->  (4, 20, 2)
-        target_sampled_actions = child_sampled_actions_batch[:, unroll_step]
 
         entropy = -(prob * log_prob_all).sum(-1)
         policy_entropy = torch.where(
@@ -1328,43 +1343,31 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         )
         policy_entropy_loss = -entropy * mask_batch[:, unroll_step]
 
-        # Project the sampled-based improved policy back onto the space of representable policies. calculate KL
-        # loss (batch_size, num_of_sampled_actions) -> (4,20) target_normalized_visit_count is
-        # categorical distribution, the range of target_log_prob_sampled_actions is (-inf, 0), add 1e-6 for
-        # numerical stability.
-        target_log_prob_sampled_actions = torch.log(target_normalized_visit_count + 1e-6)
-
-        # Vectorized gather over all K sampled actions:
-        # ptree produces (batch_size, K) while ctree produces (batch_size, K, 1).
-        action_indices = target_sampled_actions.reshape(policy_logits.size(0), -1).long()
-        is_valid = (action_indices >= 0).to(prob.dtype)
-        # Redirect dummy actions (-1) to index 0 to avoid CUDA index-out-of-bounds.
-        safe_indices = action_indices.clamp_min(0)
-        raw_prob = prob.gather(-1, safe_indices)
-        # Adding 1e-6 for stability; multiplying by is_valid zeros out dummy contributions.
-        log_prob_sampled_actions = torch.log(raw_prob + 1e-6) * is_valid
+        # Gather directly from log_softmax (full unmasked action space) so low-probability
+        # sampled actions keep exact gradients without log(p + 1e-6) vanishing/saturation.
+        log_prob_sampled_actions = log_prob_all.gather(-1, safe_indices) * is_valid
 
         if self._cfg.normalize_prob_of_sampled_actions:
-            # normalize the prob of sampled actions
-            prob_sampled_actions_norm = torch.exp(log_prob_sampled_actions) / torch.exp(log_prob_sampled_actions).sum(
-                -1
-            ).unsqueeze(-1).repeat(1, log_prob_sampled_actions.shape[-1]).detach()
-            # the above line is equal to the following line.
-            # prob_sampled_actions_norm = F.normalize(torch.exp(log_prob_sampled_actions), p=1., dim=-1, eps=1e-6)
-            log_prob_sampled_actions = torch.log(prob_sampled_actions_norm + 1e-6)
+            # Normalize over valid sampled actions in log-space to avoid exp() underflow.
+            masked_log_probs = log_prob_sampled_actions.masked_fill(~valid_bool, float('-inf'))
+            has_valid = valid_bool.any(dim=-1, keepdim=True)
+            safe_masked_log_probs = torch.where(has_valid, masked_log_probs, torch.zeros_like(masked_log_probs))
+            log_denom = torch.where(
+                has_valid,
+                torch.logsumexp(safe_masked_log_probs, dim=-1, keepdim=True),
+                torch.zeros_like(masked_log_probs[:, :1]),
+            ).detach()
+            log_prob_sampled_actions = (log_prob_sampled_actions - log_denom) * is_valid
 
         # NOTE: the +=.
         if self._cfg.policy_loss_type == 'KL':
-            # KL divergence loss: sum( p* log(p/q) ) = sum( p*log(p) - p*log(q) )= sum( p*log(p)) - sum( p*log(q) )
+            # KL divergence loss: sum( p * (log(p) - log(q)) ) with 0 * log(0) = 0
             policy_loss += (
-                                   torch.exp(target_log_prob_sampled_actions.detach()) *
-                                   (target_log_prob_sampled_actions.detach() - log_prob_sampled_actions)
-                           ).sum(-1) * mask_batch[:, unroll_step]
+                target_probs * (safe_target_log_probs - log_prob_sampled_actions)
+            ).sum(-1) * mask_batch[:, unroll_step]
         elif self._cfg.policy_loss_type == 'cross_entropy':
-            # cross_entropy loss: - sum(p * log (q) )
-            policy_loss += -torch.sum(
-                torch.exp(target_log_prob_sampled_actions.detach()) * log_prob_sampled_actions, 1
-            ) * mask_batch[:, unroll_step]
+            # cross_entropy loss: - sum( p * log(q) )
+            policy_loss += -(target_probs * log_prob_sampled_actions).sum(-1) * mask_batch[:, unroll_step]
 
         return policy_loss, policy_entropy, policy_entropy_loss, target_policy_entropy, target_sampled_actions
 
