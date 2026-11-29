@@ -135,7 +135,7 @@ galcon_sez_config = dict(
             reward_support_range=(-1., 2., 1.),
             value_support_range=(-1., 2., 1.),
             discrete_action_encoding_type='one_hot',
-            norm_type='BN',
+            norm_type='LN',
             # Reduce huge action space into a lower dimensional embedding space
             embed_actions= True,
             embedded_action_dim = 32,
@@ -166,7 +166,7 @@ galcon_sez_config = dict(
         use_priority=False,
         n_episode=n_episode,
         eval_freq=int(2000),
-        replay_buffer_size=int(10000 * (4 if augment_data_with_symmetry else 1)),
+        replay_buffer_size=int(40000 * (4 if augment_data_with_symmetry else 1)),
         collector_env_num=collector_env_num,
         evaluator_env_num=evaluator_env_num,
         # Whether to reflect games on x and y to augment the game buffer

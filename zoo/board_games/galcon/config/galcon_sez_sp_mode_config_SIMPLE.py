@@ -143,7 +143,7 @@ galcon_sez_config = dict(
             reward_support_range=(-1., 2., 1.),
             value_support_range=(-1., 2., 1.),
             discrete_action_encoding_type='one_hot',
-            norm_type='BN',
+            norm_type='LN',
             # Reduce huge action space into a lower dimensional embedding space
             embed_actions= True,
             embedded_action_dim = 16,
@@ -174,10 +174,8 @@ galcon_sez_config = dict(
         use_priority=False,
         n_episode=n_episode,
         eval_freq=int(1000),
-        # Increase replay buffer by 4 because symmetry augmentation is enabled
-        # 100k is typical for alphazero / muzero. With update_per_collect = 200 and batch size 256, we train on 51.2k out of 400k samples. 
-        # If validation loss is spiking, decrease update_per_collect. If running out of VRAM, decrease batch size.
-        replay_buffer_size=int(10000 * (4 if augment_data_with_symmetry else 1)),
+        # Increase replay buffer by 4 because symmetry augmentation is enabled (40k raw -> 160k transitions)
+        replay_buffer_size=int(40000 * (4 if augment_data_with_symmetry else 1)),
         collector_env_num=collector_env_num,
         evaluator_env_num=evaluator_env_num,
         # Whether to reflect games on x and y to augment the game buffer

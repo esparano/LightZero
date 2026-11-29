@@ -360,7 +360,8 @@ Experiment Backlog / TODOs
     - Two-player self_play_mode is untested (to_play sign-flipping TODOs in game_buffer_unizero; missing eval to_play=-1->1 remap and 4x symmetry augmentation).
     - Tradeoff: slower MCTS sims (Transformer KV-cache) and less 2D spatial inductive bias than SEZ conv dynamics.
 [ ] Try reanalyze
-[ ] Experiment with increasing replay_buffer_size from 40k (10k raw) to 160k (40k raw with 4x symmetry):
+[x] Experiment with increasing replay_buffer_size from 40k (10k raw) to 160k (40k raw with 4x symmetry) + LayerNorm (norm_type='LN'):
+    - Validated in live main_3_LN vs main_3_LN_160k (clean main, ~492k-505k iters): main_3_LN_160k reached 851.5 Elo @ 489k (+300 above waffleopt, vs 737.1 peak on 40k main_3_LN and 701.0 on BN main_2_compile); mainlined norm_type='LN' and replay_buffer_size=160000 (40k raw * 4x symmetry) as Galcon SP defaults.
     - Motivation: Current 40k buffer holds only ~100-115 raw games (~109s turnover at 91.6 envsteps/s). Growing to 160k (~430-460 raw games) increases random-map diversity, reduces catastrophic forgetting/overfitting, and fixes the 10x discrepancy vs. the comment in galcon_sez_sp_mode_config_SIMPLE*.py.
     - Associated parameters to adjust / consider alongside 160k buffer:
       - Policy staleness & reanalyze: 4x larger buffer quadruples transition lifespan before eviction (~550 -> ~2,200 updates at max_replay_ratio=0.055; ~5,000 updates at 0.125). Once data lives 2k+ updates, pair with testing reanalyze_ratio=0.05-0.25 (after >=5k iter warmup), reanalyze_noise=False (override default True), reanalyze_outdated=True, use_root_value=False (no-op while td_steps=max_episode_steps), and target_update_freq=100.
