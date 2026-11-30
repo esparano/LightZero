@@ -70,3 +70,16 @@ class TestGalconConfigValidation:
         cfg.env.max_episode_steps = int(cfg.env.max_episode_steps) + 50
         with pytest.raises(ValueError, match=r'Galcon episode-horizon mismatch'):
             GalconEnv.validate_config(cfg)
+
+    @pytest.mark.parametrize(
+        'module_path',
+        [
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE_1map',
+            'zoo.board_games.galcon.config.galcon_sez_bot_mode_config',
+        ],
+    )
+    def test_all_galcon_configs_default_zero_policy_entropy_weight(self, module_path):
+        mod = importlib.import_module(module_path)
+        assert float(mod.main_config.policy.policy_entropy_weight) == 0.0

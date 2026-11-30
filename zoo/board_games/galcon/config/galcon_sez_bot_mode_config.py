@@ -150,6 +150,8 @@ galcon_sez_config = dict(
         num_unroll_steps=5,
         lstm_horizon_len=5,
         policy_loss_type='cross_entropy',
+        # Standard AlphaZero/MuZero (0 entropy bonus); avoids unmasked 4097-action root entropy drift after BUG-2
+        policy_entropy_weight=0.0,
         use_priority=False,
         n_episode=n_episode,
         eval_freq=int(2000),
