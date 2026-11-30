@@ -400,3 +400,10 @@ Experiment Backlog / TODOs
     - Generalization: Switch from single-map (map_seed=2) to true random maps (map_seed=None) with policy_head_type='factored_spatial' (expected ~15M-50M+ envsteps for general superhuman play on random 6-8p maps).
     - Replay ratio / throughput: Experiment with raising max_replay_ratio above 0.04 (e.g. 0.08-0.12) once actor throughput or reanalysis can support it without overfitting.
       - Future multi-select note: the same bilinear score (u_i . v_dst / sqrt(D) + s_i + b_{|dy|,|dx|}) also extends to AlphaStar-style Bernoulli source gating p(select i | dst) if structured multi-select actions are ever added.
+[ ] Test KataGo/LC0-style configurable MCTS FPU reduction (fpu_reduction) on top of fixed BUG-4+5 minimax MCTS:
+    - Motivation: With BUG-4 fixed (exact parent-perspective mean_q for unvisited children, zero FPU reduction), 50-sim MCTS spreads visits across 5.5-7.1 of K=8 children in winning positions (v > +0.2) instead of focusing deeply on 3.3-3.7 children like the accidental pre-BUG-4 pessimistic FPU did. Standard AlphaZero/KataGo/LC0 engines explicitly subtract an FPU reduction so unvisited moves aren't assumed as good as an already-searched strong move.
+    - Design: Add configurable `fpu_reduction` (default `0.0` for exact baseline parity) to `CNode::compute_mean_q` / `cucb_score_precomputed` (`lzero/mcts/ctree/ctree_sampled_efficientzero/lib/cnode.cpp`, remember to rebuild with `setup.py build_ext --inplace`) and `Node.compute_mean_q` (`lzero/mcts/ptree/ptree_sez.py`).
+    - Variants to test:
+      - Simple constant reduction: `fpu = mean_q - fpu_reduction` (sweep `0.1`, `0.2`, `0.3`).
+      - KataGo/LC0 policy-mass-scaled reduction: `fpu = parent_value - c_fpu * sqrt(visited_policy_mass)` (e.g. `c_fpu = 0.2-0.4`, optionally smaller or `0.0` at the root when using Dirichlet noise / Gumbel completed_q).
+    - Quick pre-training check: Run a frozen-weight paired H2H MCTS ablation (50 sims, e.g. 64-128 paired games) sweeping `fpu_reduction` before spending a full training run.
