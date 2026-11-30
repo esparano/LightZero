@@ -407,3 +407,12 @@ Experiment Backlog / TODOs
       - Simple constant reduction: `fpu = mean_q - fpu_reduction` (sweep `0.1`, `0.2`, `0.3`).
       - KataGo/LC0 policy-mass-scaled reduction: `fpu = parent_value - c_fpu * sqrt(visited_policy_mass)` (e.g. `c_fpu = 0.2-0.4`, optionally smaller or `0.0` at the root when using Dirichlet noise / Gumbel completed_q).
     - Quick pre-training check: Run a frozen-weight paired H2H MCTS ablation (50 sims, e.g. 64-128 paired games) sweeping `fpu_reduction` before spending a full training run.
+[ ] Experiment with C++ Exact-Simulator AlphaZero / Sampled AlphaZero (using galcon-bot-arena's C++17 physics inside MCTS):
+    - Key insight on branching factor vs. dynamics: Learned-prior action sampling (K-sampled / Gumbel-Top-K / progressive widening / autoregressive multi-select) is orthogonal to learned dynamics (MuZero) vs. exact simulator (AlphaZero). Sampled AlphaZero keeps learned-prior sampling for huge branching factors (4,097 single-sends, variable send %, or millions of multi-select subsets) while replacing SEZ's approximate conv dynamics with exact C++ physics + exact legal action masks at every tree depth.
+    - Motivation:
+      - Eliminates compounding latent-dynamics drift past depth 5 and avoids wasting network capacity suppressing ~4,070 illegal logits at depth >= 1 (100% of network capacity goes to pure policy + value evaluation).
+      - Handles mild physics/G2 jitter cleanly without "locking onto one RNG outcome" by running clean/mean physics inside MCTS while training the value head on jittered/real env outcomes (and re-syncing the root every 0.25s).
+      - Pairs naturally with KataGo-style Playout Cap Randomization (e.g. 25% full 400-800-sim policy turns, 75% fast 30-50-sim turns), auxiliary final-margin/planet-ownership heads, and a Planet/Fleet Graph Transformer.
+    - Implementation paths to evaluate:
+      - LightZero already has `lzero/policy/sampled_alphazero.py` and `lzero/policy/gumbel_alphazero.py`, though for maximum throughput a native C++ MCTS + batched GPU NN leaf evaluator built directly on `galcon-bot-arena`'s POD `SimState` (already ~167 KB, microsecond stepping, existing `bots/cpp/` MCTS scaffold) avoids Python-per-node overhead.
+      - On small 6p single-send maps (`~10-30` legal moves), test expanding all legal actions first; scale to Sampled AlphaZero (`K=16-32` or autoregressive `(src_subset, dst, pct)`) once multi-select / variable send % / 12-20p maps push the branching factor into the thousands/millions.
