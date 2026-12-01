@@ -446,6 +446,7 @@ class DynamicsNetwork(nn.Module):
         # If true, reduce embedded actions (not latent_channels) to embedded_action_dim
         embed_actions: bool = False,
         embedded_action_dim: int = 16,
+        reward_head_type: str = 'lstm',
     ):
         """
         Overview:
@@ -542,24 +543,44 @@ class DynamicsNetwork(nn.Module):
 
         # input_shape: （sequence_length，batch_size，input_size)
         # output_shape: (sequence_length, batch_size, hidden_size)
-        self.lstm = nn.LSTM(input_size=self.flatten_input_size_for_reward_head, hidden_size=self.lstm_hidden_size)
+        if reward_head_type not in ('lstm', 'pooled_mlp'):
+            raise ValueError(f"Unsupported reward_head_type: {reward_head_type!r}. Must be 'lstm' or 'pooled_mlp'.")
+        self.reward_head_type = reward_head_type
 
-        if norm_type == 'BN':
-            self.norm_value_prefix = nn.BatchNorm1d(self.lstm_hidden_size)
-        elif norm_type in ('LN', 'GN'):
-            self.norm_value_prefix = nn.LayerNorm(self.lstm_hidden_size)
+        if self.reward_head_type == 'lstm':
+            self.lstm = nn.LSTM(input_size=self.flatten_input_size_for_reward_head, hidden_size=self.lstm_hidden_size)
 
-        self.fc_reward_head = MLP(
-            in_channels=self.lstm_hidden_size,
-            hidden_channels=reward_head_hidden_channels[0],
-            out_channels=output_support_size,
-            layer_num=len(reward_head_hidden_channels) + 1,
-            activation=self.activation,
-            norm_type=mlp_norm_type,
-            output_activation=False,
-            output_norm=False,
-            last_linear_layer_init_zero=last_linear_layer_init_zero
-        )
+            if norm_type == 'BN':
+                self.norm_value_prefix = nn.BatchNorm1d(self.lstm_hidden_size)
+            elif norm_type in ('LN', 'GN'):
+                self.norm_value_prefix = nn.LayerNorm(self.lstm_hidden_size)
+
+            self.fc_reward_head = MLP(
+                in_channels=self.lstm_hidden_size,
+                hidden_channels=reward_head_hidden_channels[0],
+                out_channels=output_support_size,
+                layer_num=len(reward_head_hidden_channels) + 1,
+                activation=self.activation,
+                norm_type=mlp_norm_type,
+                output_activation=False,
+                output_norm=False,
+                last_linear_layer_init_zero=last_linear_layer_init_zero
+            )
+        else:
+            self.lstm = None
+            self.norm_value_prefix = None
+            pooled_hidden = min(int(reward_head_hidden_channels[0]), max(2 * reward_head_channels, 32))
+            self.fc_reward_head = MLP(
+                in_channels=2 * reward_head_channels,
+                hidden_channels=pooled_hidden,
+                out_channels=output_support_size,
+                layer_num=2,
+                activation=self.activation,
+                norm_type=mlp_norm_type,
+                output_activation=False,
+                output_norm=False,
+                last_linear_layer_init_zero=last_linear_layer_init_zero
+            )
 
     def forward(
         self,
@@ -635,36 +656,43 @@ class DynamicsNetwork(nn.Module):
         x = self.conv1x1_reward(next_latent_state)
         x = self.norm_reward(x)
         x = self.activation(x)
-        x = x.reshape(-1, self.flatten_input_size_for_reward_head)
 
-        # use lstm to predict value_prefix and reward_hidden_state
-        if (
-            hasattr(torch, 'compiler')
-            and torch.compiler.is_compiling()
-            and self.lstm.num_layers == 1
-            and not self.lstm.bidirectional
-            and not self.lstm.batch_first
-        ):
-            # Exact 1-step LSTM gate computation reusing self.lstm's parameters so torch.compile
-            # avoids Dynamo's nn.LSTM graph breaks / allow_rnn shape bugs with zero state_dict changes.
-            h0 = reward_hidden_state[0].squeeze(0)
-            c0 = reward_hidden_state[1].squeeze(0)
-            lstm_params = self.lstm._parameters
-            gates = (
-                F.linear(x, lstm_params['weight_ih_l0'], lstm_params.get('bias_ih_l0'))
-                + F.linear(h0, lstm_params['weight_hh_l0'], lstm_params.get('bias_hh_l0'))
-            )
-            i_g, f_g, g_g, o_g = gates.chunk(4, dim=-1)
-            c1 = torch.sigmoid(f_g) * c0 + torch.sigmoid(i_g) * torch.tanh(g_g)
-            h1 = torch.sigmoid(o_g) * torch.tanh(c1)
-            next_reward_hidden_state = (h1.unsqueeze(0), c1.unsqueeze(0))
-            value_prefix = h1
+        if self.reward_head_type == 'pooled_mlp':
+            mean_pool = x.mean(dim=(-2, -1))
+            max_pool = x.amax(dim=(-2, -1))
+            value_prefix = self.fc_reward_head(torch.cat([mean_pool, max_pool], dim=-1))
+            next_reward_hidden_state = reward_hidden_state
         else:
-            value_prefix, next_reward_hidden_state = self.lstm(x.unsqueeze(0), reward_hidden_state)
-            value_prefix = value_prefix.squeeze(0)
+            x = x.reshape(-1, self.flatten_input_size_for_reward_head)
 
-        value_prefix = self.norm_value_prefix(value_prefix)
-        value_prefix = self.activation(value_prefix)
-        value_prefix = self.fc_reward_head(value_prefix)
+            # use lstm to predict value_prefix and reward_hidden_state
+            if (
+                hasattr(torch, 'compiler')
+                and torch.compiler.is_compiling()
+                and self.lstm.num_layers == 1
+                and not self.lstm.bidirectional
+                and not self.lstm.batch_first
+            ):
+                # Exact 1-step LSTM gate computation reusing self.lstm's parameters so torch.compile
+                # avoids Dynamo's nn.LSTM graph breaks / allow_rnn shape bugs with zero state_dict changes.
+                h0 = reward_hidden_state[0].squeeze(0)
+                c0 = reward_hidden_state[1].squeeze(0)
+                lstm_params = self.lstm._parameters
+                gates = (
+                    F.linear(x, lstm_params['weight_ih_l0'], lstm_params.get('bias_ih_l0'))
+                    + F.linear(h0, lstm_params['weight_hh_l0'], lstm_params.get('bias_hh_l0'))
+                )
+                i_g, f_g, g_g, o_g = gates.chunk(4, dim=-1)
+                c1 = torch.sigmoid(f_g) * c0 + torch.sigmoid(i_g) * torch.tanh(g_g)
+                h1 = torch.sigmoid(o_g) * torch.tanh(c1)
+                next_reward_hidden_state = (h1.unsqueeze(0), c1.unsqueeze(0))
+                value_prefix = h1
+            else:
+                value_prefix, next_reward_hidden_state = self.lstm(x.unsqueeze(0), reward_hidden_state)
+                value_prefix = value_prefix.squeeze(0)
+
+            value_prefix = self.norm_value_prefix(value_prefix)
+            value_prefix = self.activation(value_prefix)
+            value_prefix = self.fc_reward_head(value_prefix)
 
         return next_latent_state, next_reward_hidden_state, value_prefix

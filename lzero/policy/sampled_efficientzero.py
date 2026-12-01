@@ -128,8 +128,10 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             fixed_sigma_value=0.3,
             # (bool) whether to learn bias in the last linear layer in value and policy head.
             bias=True,
-            # (str) The type of action encoding. Options are ['one_hot', 'not_one_hot']. Default to 'one_hot'.
+            # (str) The type of action encoding. Options are ['one_hot', 'not_one_hot', 'spatial_planes']. Default to 'one_hot'.
             discrete_action_encoding_type='one_hot',
+            # (str) Dynamics reward-prefix head architecture. Options are ['lstm', 'pooled_mlp']. Default to 'lstm'.
+            reward_head_type='lstm',
             # (bool) whether to use res connection in dynamics.
             res_connection_in_dynamics=True,
             # (str) The type of normalization in MuZero model. Options are ['BN', 'LN']. Default to 'LN'.

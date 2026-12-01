@@ -668,3 +668,166 @@ if __name__ == "__main__":
     assert reward_hidden_state[0].shape == torch.Size([1, batch_size, lstm_hidden_size])
     assert reward_hidden_state[1].shape == torch.Size([1, batch_size, lstm_hidden_size])
     assert value_prefix.shape == torch.Size([batch_size, output_support_size])
+
+
+class TestSpatialPlanesAndPooledRewardHead:
+    """Unit tests for spatial_planes dynamics action encoding and pooled_mlp reward head."""
+
+    @staticmethod
+    def _make_model(
+        discrete_action_encoding_type: str = 'spatial_planes',
+        reward_head_type: str = 'lstm',
+        action_space_size: int = 4097,
+        norm_type: str = 'GN',
+    ):
+        return SampledEfficientZeroModel(
+            observation_shape=(56, 8, 8),
+            action_space_size=action_space_size,
+            continuous_action_space=False,
+            num_of_sampled_actions=8,
+            num_res_blocks=3,
+            num_channels=16,
+            reward_head_channels=8,
+            value_head_channels=8,
+            policy_head_channels=16,
+            reward_head_hidden_channels=[64],
+            value_head_hidden_channels=[64],
+            policy_head_hidden_channels=[128],
+            reward_support_range=(-1.0, 2.0, 1.0),
+            value_support_range=(-1.0, 2.0, 1.0),
+            categorical_distribution=True,
+            self_supervised_learning_loss=True,
+            downsample=False,
+            lstm_hidden_size=32,
+            discrete_action_encoding_type=discrete_action_encoding_type,
+            norm_type=norm_type,
+            embed_actions=True,
+            embedded_action_dim=16,
+            policy_head_type='factored_spatial',
+            policy_head_embed_dim=32,
+            reward_head_type=reward_head_type,
+        )
+
+    @pytest.mark.parametrize('reward_head_type', ['lstm', 'pooled_mlp'])
+    def test_spatial_planes_exact_coordinates_and_reflection_equivariance(self, reward_head_type):
+        torch.manual_seed(0)
+        model = self._make_model(
+            discrete_action_encoding_type='spatial_planes',
+            reward_head_type=reward_head_type,
+            norm_type='GN',
+        ).eval()
+
+        # Verify action_conv is NOT created for spatial_planes and parameter counts shrink as expected
+        assert not hasattr(model.dynamics_network, 'action_conv')
+        assert model.dynamics_network.conv.in_channels == 16 + 2
+        if reward_head_type == 'pooled_mlp':
+            assert model.dynamics_network.lstm is None
+            dyn_params = sum(p.numel() for p in model.dynamics_network.parameters())
+            assert dyn_params < 30000, f"Expected tiny pooled_mlp dynamics (<30k), got {dyn_params}"
+
+        # Symmetrize 3x3 conv kernels so exact 4x X/Y reflection equivariance holds end-to-end
+        with torch.no_grad():
+            for m in model.modules():
+                if isinstance(m, torch.nn.Conv2d) and m.weight.shape[-2:] == (3, 3):
+                    w = m.weight
+                    m.weight.copy_(0.25 * (w + torch.flip(w, [-1]) + torch.flip(w, [-2]) + torch.flip(w, [-2, -1])))
+
+        # Capture the exact action_encoding tensor fed into dynamics_network to assert exact (y, x) placement
+        captured = {}
+        orig_dyn_fwd = model.dynamics_network.forward
+        def _capture_fwd(sae, rh, *args, **kwargs):
+            captured['act_planes'] = sae[:, -2:, :, :].detach().clone()
+            return orig_dyn_fwd(sae, rh, *args, **kwargs)
+        model.dynamics_network.forward = _capture_fwd
+
+        obs = torch.randn(3, 56, 8, 8)
+        # Actions: pass (0), send (x=1,y=2)->(x=6,y=5), send (x=0,y=7)->(x=4,y=1)
+        src_coords = [(None, None), (1, 2), (0, 7)]
+        dst_coords = [(None, None), (6, 5), (4, 1)]
+
+        def encode_act(sx, sy, dx, dy):
+            if sx is None:
+                return 0
+            return 1 + (sy * 8 + sx) * 64 + (dy * 8 + dx)
+
+        acts = torch.tensor([encode_act(*s, *d) for s, d in zip(src_coords, dst_coords)], dtype=torch.long)
+
+        with torch.no_grad():
+            init_out = model.initial_inference(obs)
+            dyn_out = model.recurrent_inference(init_out.latent_state, init_out.reward_hidden_state, acts)
+
+            # Verify exact plane contents: pass is all-zeros; sends have single 1.0 at (src_y, src_x) & (dst_y, dst_x)
+            ap = captured['act_planes']
+            assert ap[0].abs().sum().item() == 0.0
+            assert ap[1, 0].sum().item() == 1.0 and ap[1, 0, 2, 1].item() == 1.0
+            assert ap[1, 1].sum().item() == 1.0 and ap[1, 1, 5, 6].item() == 1.0
+            assert ap[2, 0].sum().item() == 1.0 and ap[2, 0, 7, 0].item() == 1.0
+            assert ap[2, 1].sum().item() == 1.0 and ap[2, 1, 1, 4].item() == 1.0
+
+            # Horizontal X-flip (dim=-1): x -> 7 - x
+            obs_fx = torch.flip(obs, dims=[-1])
+            acts_fx = torch.tensor(
+                [encode_act(None if sx is None else 7 - sx, sy, None if dx is None else 7 - dx, dy)
+                 for (sx, sy), (dx, dy) in zip(src_coords, dst_coords)],
+                dtype=torch.long,
+            )
+            init_fx = model.initial_inference(obs_fx)
+            dyn_fx = model.recurrent_inference(init_fx.latent_state, init_fx.reward_hidden_state, acts_fx)
+            torch.testing.assert_close(dyn_fx.latent_state, torch.flip(dyn_out.latent_state, dims=[-1]), atol=1e-5, rtol=1e-5)
+            if reward_head_type == 'pooled_mlp':
+                torch.testing.assert_close(dyn_fx.value_prefix, dyn_out.value_prefix, atol=1e-5, rtol=1e-5)
+
+            # Vertical Y-flip (dim=-2): y -> 7 - y
+            obs_fy = torch.flip(obs, dims=[-2])
+            acts_fy = torch.tensor(
+                [encode_act(sx, None if sy is None else 7 - sy, dx, None if dy is None else 7 - dy)
+                 for (sx, sy), (dx, dy) in zip(src_coords, dst_coords)],
+                dtype=torch.long,
+            )
+            init_fy = model.initial_inference(obs_fy)
+            dyn_fy = model.recurrent_inference(init_fy.latent_state, init_fy.reward_hidden_state, acts_fy)
+            torch.testing.assert_close(dyn_fy.latent_state, torch.flip(dyn_out.latent_state, dims=[-2]), atol=1e-5, rtol=1e-5)
+            if reward_head_type == 'pooled_mlp':
+                torch.testing.assert_close(dyn_fy.value_prefix, dyn_out.value_prefix, atol=1e-5, rtol=1e-5)
+
+    def test_spatial_planes_supports_redirect_two_layers(self):
+        model = self._make_model(
+            discrete_action_encoding_type='spatial_planes',
+            reward_head_type='pooled_mlp',
+            action_space_size=8193,
+            norm_type='GN',
+        ).eval()
+        assert model.spatial_action_num_layers == 2
+        assert model.dynamics_network.conv.in_channels == 16 + 4
+        obs = torch.randn(2, 56, 8, 8)
+        acts = torch.tensor([0, 4097 + 10 * 64 + 20], dtype=torch.long)
+        with torch.no_grad():
+            init_out = model.initial_inference(obs)
+            dyn_out = model.recurrent_inference(init_out.latent_state, init_out.reward_hidden_state, acts)
+        assert dyn_out.latent_state.shape == (2, 16, 8, 8)
+        assert dyn_out.value_prefix.shape == (2, 3)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for torch.compile reduce-overhead parity")
+    @pytest.mark.parametrize('reward_head_type', ['lstm', 'pooled_mlp'])
+    def test_cuda_compile_reduce_overhead_parity(self, reward_head_type):
+        torch.manual_seed(7)
+        model = self._make_model(
+            discrete_action_encoding_type='spatial_planes',
+            reward_head_type=reward_head_type,
+            norm_type='GN',
+        ).cuda().eval()
+        obs = torch.randn(8, 56, 8, 8, device='cuda')
+        acts = torch.tensor([0, 1, 631, 4096, 128, 0, 2048, 3000], dtype=torch.long, device='cuda')
+
+        def step_fn(m, x, a):
+            out0 = m.initial_inference(x)
+            out1 = m.recurrent_inference(out0.latent_state, out0.reward_hidden_state, a)
+            return out1.latent_state, out1.value, out1.value_prefix, out1.policy_logits
+
+        compiled_fn = torch.compile(step_fn, mode='reduce-overhead')
+        with torch.no_grad():
+            ref = step_fn(model, obs, acts)
+            _ = compiled_fn(model, obs, acts)
+            got = compiled_fn(model, obs, acts)
+        for r, g in zip(ref, got):
+            torch.testing.assert_close(g, r, atol=3e-3, rtol=1e-2)

@@ -57,6 +57,7 @@ class SampledEfficientZeroModel(nn.Module):
             policy_head_type: str = 'flat',
             policy_head_embed_dim: int = 32,
             policy_head_pass_hidden_channels: Optional[SequenceType] = None,
+            reward_head_type: str = 'lstm',
             *args,
             **kwargs,
     ):
@@ -156,8 +157,10 @@ class SampledEfficientZeroModel(nn.Module):
         # The dim of action space. For discrete action space, it's 1.
         # For continuous action space, it is the dim of action.
         self.action_space_dim = action_space_size if self.continuous_action_space else 1
-        assert discrete_action_encoding_type in ['one_hot', 'not_one_hot'], discrete_action_encoding_type
+        assert discrete_action_encoding_type in ['one_hot', 'not_one_hot', 'spatial_planes'], discrete_action_encoding_type
         self.discrete_action_encoding_type = discrete_action_encoding_type
+        self.spatial_action_num_layers = 0
+        self.reward_head_type = reward_head_type
         if self.continuous_action_space:
             self.action_encoding_dim = action_space_size
         else:
@@ -165,6 +168,24 @@ class SampledEfficientZeroModel(nn.Module):
                 self.action_encoding_dim = action_space_size
             elif self.discrete_action_encoding_type == 'not_one_hot':
                 self.action_encoding_dim = 1
+            elif self.discrete_action_encoding_type == 'spatial_planes':
+                if downsample:
+                    raise ValueError("discrete_action_encoding_type='spatial_planes' requires downsample=False.")
+                if isinstance(observation_shape, int) or len(observation_shape) != 3:
+                    raise ValueError(
+                        f"discrete_action_encoding_type='spatial_planes' requires 3D (C, H, W) observation_shape, "
+                        f"got {observation_shape}."
+                    )
+                num_cells = int(observation_shape[1]) * int(observation_shape[2])
+                pair_count = num_cells * num_cells
+                send_count = int(action_space_size) - 1
+                if send_count <= 0 or send_count % pair_count != 0:
+                    raise ValueError(
+                        f"action_space_size={action_space_size} is incompatible with spatial_planes on "
+                        f"grid ({observation_shape[1]}, {observation_shape[2]}): expected 1 + L * (H*W)^2."
+                    )
+                self.spatial_action_num_layers = send_count // pair_count
+                self.action_encoding_dim = 2 * self.spatial_action_num_layers
 
         self.lstm_hidden_size = lstm_hidden_size
         self.proj_hid = proj_hid
@@ -222,6 +243,8 @@ class SampledEfficientZeroModel(nn.Module):
             activation=activation,
         )
 
+        # spatial_planes already produces compact (2 * L) spatial channels — never run flat 1x1 action_conv on them
+        use_embed_actions = bool(embed_actions) and (self.discrete_action_encoding_type != 'spatial_planes')
         self.dynamics_network = DynamicsNetwork(
             observation_shape,
             self.action_encoding_dim,
@@ -236,8 +259,9 @@ class SampledEfficientZeroModel(nn.Module):
             last_linear_layer_init_zero=self.last_linear_layer_init_zero,
             activation=activation,
             norm_type=norm_type,
-            embed_actions=embed_actions,
+            embed_actions=use_embed_actions,
             embedded_action_dim=embedded_action_dim,
+            reward_head_type=self.reward_head_type,
         )
 
         self.prediction_network = PredictionNetwork(
@@ -470,6 +494,30 @@ class SampledEfficientZeroModel(nn.Module):
                 action_encoding = action_encoding_tmp.expand(
                     latent_state.shape[0], self.action_space_size, latent_state.shape[2], latent_state.shape[3]
                 )
+
+            elif self.discrete_action_encoding_type == 'spatial_planes':
+                # Decode discrete Galcon action_id -> deterministic (B, 2*L, H, W) binary planes:
+                #   action == 0 (pass): all zeros
+                #   action >= 1 (send/redirect): 1.0 at (src_y, src_x) in channel 2*l and (dst_y, dst_x) in channel 2*l+1
+                action_idx = action.reshape(-1).to(device=latent_state.device, dtype=torch.long)
+                batch_size = action_idx.shape[0]
+                height = latent_state.shape[2]
+                width = latent_state.shape[3]
+                num_cells = height * width
+                pair_count = num_cells * num_cells
+                is_send = action_idx > 0
+                send_idx = (action_idx - 1).clamp_min(0)
+                layer_idx = send_idx // pair_count
+                rem = send_idx % pair_count
+                src_cell = rem // num_cells
+                dst_cell = rem % num_cells
+
+                planes = latent_state.new_zeros((batch_size, 2 * self.spatial_action_num_layers, num_cells))
+                val = is_send.to(dtype=latent_state.dtype)
+                batch_arange = torch.arange(batch_size, device=latent_state.device)
+                planes[batch_arange, 2 * layer_idx, src_cell] = val
+                planes[batch_arange, 2 * layer_idx + 1, dst_cell] = val
+                action_encoding = planes.view(batch_size, 2 * self.spatial_action_num_layers, height, width)
 
             elif self.discrete_action_encoding_type == 'not_one_hot':
                 # Stack latent_state with the normalized encoded action.
