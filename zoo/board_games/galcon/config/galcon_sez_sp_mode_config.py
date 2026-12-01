@@ -134,7 +134,8 @@ galcon_sez_config = dict(
             # "start, stop, step" format where stop is EXCLUSIVE -> bins [-1, 0, +1]
             reward_support_range=(-1., 2., 1.),
             value_support_range=(-1., 2., 1.),
-            discrete_action_encoding_type='one_hot',
+            discrete_action_encoding_type='spatial_planes',
+            reward_head_type='pooled_mlp',
             norm_type='LN',
             # Reduce huge action space into a lower dimensional embedding space
             embed_actions= True,
