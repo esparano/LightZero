@@ -123,7 +123,7 @@ galcon_sez_config = dict(
             value_support_range=(-1., 2., 1.),
             discrete_action_encoding_type='spatial_planes',
             reward_head_type='pooled_mlp',
-            norm_type='BN',            
+            norm_type='GN',
             # Reduce huge action space into a lower dimensional embedding space
             embed_actions= True,
             embedded_action_dim = 32,
