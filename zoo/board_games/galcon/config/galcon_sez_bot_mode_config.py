@@ -27,8 +27,8 @@ grid_width = int(math.ceil((2 * grid_max_x) / grid_square_size))
 grid_height = int(math.ceil((2 * grid_max_y) / grid_square_size))
 augment_data_with_symmetry=True
 
-collector_env_num = 8
-n_episode = 8
+collector_env_num = 32
+n_episode = 32
 evaluator_env_num = 5
 num_simulations = 50
 K = 16

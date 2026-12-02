@@ -39,8 +39,8 @@ grid_height = int(math.ceil((2 * grid_max_y) / grid_square_size))
 augment_data_with_symmetry=True
 
 # TODO: Optimize all of this.
-collector_env_num = 8
-n_episode = 8
+collector_env_num = 32
+n_episode = 32
 # The number of parallel environments to evaluate for
 evaluator_env_num = 5
 n_evaluator_episode = 5

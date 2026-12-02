@@ -346,8 +346,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument('--seed', type=int, default=0, help='Base seed (actors use seed + 100 + i).')
     p_launch.add_argument('--num-actors', type=int, default=2, help='Number of self-play actor processes.')
     p_launch.add_argument('--actor-device', default='cpu', choices=['cpu', 'cuda', 'auto'])
-    p_launch.add_argument('--actor-env-num', type=int, default=None)
-    p_launch.add_argument('--actor-n-episode', type=int, default=None)
+    p_launch.add_argument(
+        '--actor-env-num',
+        type=int,
+        default=32,
+        help='Override collector_env_num for self-play actors (default: 32).',
+    )
+    p_launch.add_argument(
+        '--actor-n-episode',
+        type=int,
+        default=None,
+        help='Override n_episode for self-play actors (defaults to --actor-env-num when omitted).',
+    )
     p_launch.add_argument(
         '--num-gpu-actors',
         type=int,
@@ -358,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
         '--gpu-actor-env-num',
         type=int,
         default=None,
-        help='Override collector_env_num for --num-gpu-actors (e.g. 32; falls back to --actor-env-num).',
+        help='Override collector_env_num for --num-gpu-actors (e.g. 64; falls back to --actor-env-num, default 32).',
     )
     p_launch.add_argument(
         '--gpu-actor-n-episode',
@@ -605,6 +615,11 @@ def _run_launch(args: argparse.Namespace) -> int:
                 exit_code = int(early_rc or 0)
                 return exit_code
 
+        std_n_episode = (
+            args.actor_n_episode
+            if args.actor_n_episode is not None
+            else args.actor_env_num
+        )
         for i in range(num_std_actors):
             actor_cmd = base_cmd + [
                 'actor',
@@ -617,8 +632,8 @@ def _run_launch(args: argparse.Namespace) -> int:
             ]
             if args.actor_env_num is not None:
                 actor_cmd += ['--env-num', str(args.actor_env_num)]
-            if args.actor_n_episode is not None:
-                actor_cmd += ['--n-episode', str(args.actor_n_episode)]
+            if std_n_episode is not None:
+                actor_cmd += ['--n-episode', str(std_n_episode)]
             if args.env_manager is not None:
                 actor_cmd += ['--env-manager', args.env_manager]
             _spawn(f'actor_{i}', actor_cmd, device=args.actor_device)
@@ -634,7 +649,7 @@ def _run_launch(args: argparse.Namespace) -> int:
             else (
                 args.gpu_actor_env_num
                 if getattr(args, 'gpu_actor_env_num', None) is not None
-                else args.actor_n_episode
+                else std_n_episode
             )
         )
         for j in range(num_gpu_actors):

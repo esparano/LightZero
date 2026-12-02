@@ -809,3 +809,77 @@ def test_launch_hybrid_cpu_and_gpu_actors(tmp_path, monkeypatch):
         assert _flag_val(p.cmd, '--env-num') == '32'
         assert _flag_val(p.cmd, '--n-episode') == '32'
         assert _flag_val(p.cmd, '--env-manager') == 'base'
+
+
+@pytest.mark.unittest
+def test_launch_and_galcon_configs_default_env_num_at_least_32(tmp_path, monkeypatch):
+    """Verify async_split launch and Galcon SEZ configs default actor env_num/n_episode >= 32."""
+    from lzero.entry.async_split import cli as cli_mod
+    from lzero.entry.async_split.cli import build_parser
+
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0')
+    monkeypatch.setattr(cli_mod, 'load_config_from_py', lambda _p: (EasyDict(exp_name='x'), EasyDict()))
+
+    spawned = []
+
+    class _FakeProc:
+        def __init__(self, cmd, env):
+            self.cmd = list(cmd)
+            self.env = dict(env)
+            self._rc = 0 if cmd[3] == 'learner' else None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self._rc = 0
+
+        def wait(self, timeout=None):
+            self._rc = 0
+            return 0
+
+        def kill(self):
+            self._rc = -9
+
+    monkeypatch.setattr(cli_mod.subprocess, 'Popen', lambda cmd, stdout=None, stderr=None, env=None: (spawned.append(_FakeProc(cmd, env or {})) or spawned[-1]))
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            'launch',
+            '--config', 'dummy.py',
+            '--run-dir', str(tmp_path / 'run_defaults'),
+            '--num-actors', '2',
+            '--num-gpu-actors', '1',
+        ]
+    )
+    assert args.actor_env_num == 32
+    assert cli_mod._run_launch(args) == 0
+
+    def _flag_val(cmd, flag):
+        return cmd[cmd.index(flag) + 1]
+
+    actors = [p for p in spawned if p.cmd[3] == 'actor']
+    assert len(actors) == 3
+    for p in actors:
+        assert int(_flag_val(p.cmd, '--env-num')) >= 32
+        assert int(_flag_val(p.cmd, '--n-episode')) >= 32
+
+    from zoo.board_games.galcon.config import (
+        galcon_sez_bot_mode_config,
+        galcon_sez_sp_mode_config,
+        galcon_sez_sp_mode_config_SIMPLE,
+        galcon_sez_sp_mode_config_SIMPLE_1map,
+    )
+
+    for mod in (
+        galcon_sez_sp_mode_config_SIMPLE,
+        galcon_sez_sp_mode_config_SIMPLE_1map,
+        galcon_sez_sp_mode_config,
+        galcon_sez_bot_mode_config,
+    ):
+        assert mod.collector_env_num >= 32
+        assert mod.n_episode >= 32
+        assert mod.main_config.env.collector_env_num >= 32
+        assert mod.main_config.policy.collector_env_num >= 32
+        assert mod.main_config.policy.n_episode >= 32
