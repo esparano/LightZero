@@ -249,9 +249,10 @@ def build_parser() -> argparse.ArgumentParser:
         '--elo-anchor-bots',
         default='auto',
         help=(
-            "Comma-separated anchor bots, 'auto' (curated galcon_bot_arena defaults including "
-            "random, expand, sparky, waffleopt, wafflenn, hivemind), or 'all' (all registered "
-            "galcon_bot_arena bots; first is pinned to 0.0 Elo)."
+            "Comma-separated anchor bots, 'auto' (calibrated playable bot roster from the "
+            "ruleset-matched galcon-bot-arena/ladders/ canonical ladder, falling back to "
+            "registered galcon_bot_arena bots), or 'all' (all registered galcon_bot_arena "
+            "bots except 'pass'; first is pinned to 0.0 Elo)."
         ),
     )
     p_eval.add_argument(
@@ -264,8 +265,9 @@ def build_parser() -> argparse.ArgumentParser:
         '--elo-benchmark-pool',
         default='auto',
         help=(
-            "Calibrated fixed-anchor benchmark pool JSON path, 'auto' (auto-load ruleset-matched "
-            "benchmark_pool.json to prevent anchor Elo drift), or 'none' (pin only bot:random=0.0)."
+            "Calibrated fixed-anchor ladder/pool JSON path, 'auto' (auto-load ruleset-matched "
+            "galcon-bot-arena/ladders/ canonical ladder, falling back to benchmark_pool.json "
+            "to prevent anchor Elo drift), or 'none' (pin only bot:random=0.0)."
         ),
     )
 
@@ -303,9 +305,10 @@ def build_parser() -> argparse.ArgumentParser:
         '--anchor-bots',
         default='auto',
         help=(
-            "Comma-separated anchor bots, 'auto' (curated galcon_bot_arena defaults including "
-            "random, expand, sparky, waffleopt, wafflenn, hivemind), or 'all' (all registered "
-            "galcon_bot_arena bots; first is pinned to 0.0 Elo)."
+            "Comma-separated anchor bots, 'auto' (calibrated playable bot roster from the "
+            "ruleset-matched galcon-bot-arena/ladders/ canonical ladder, falling back to "
+            "registered galcon_bot_arena bots), or 'all' (all registered galcon_bot_arena "
+            "bots except 'pass'; first is pinned to 0.0 Elo)."
         ),
     )
     p_tourn.add_argument(
@@ -340,8 +343,9 @@ def build_parser() -> argparse.ArgumentParser:
         '--benchmark-pool',
         default='auto',
         help=(
-            "Calibrated fixed-anchor benchmark pool JSON path, 'auto' (auto-load ruleset-matched "
-            "benchmark_pool.json), or 'none' (pin only bot:random=0.0)."
+            "Calibrated fixed-anchor ladder/pool JSON path, 'auto' (auto-load ruleset-matched "
+            "galcon-bot-arena/ladders/ canonical ladder, falling back to benchmark_pool.json), "
+            "or 'none' (pin only bot:random=0.0)."
         ),
     )
     p_tourn.add_argument(

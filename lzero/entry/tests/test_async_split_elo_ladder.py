@@ -1276,3 +1276,117 @@ def test_fixed_anchor_bt_solver_eliminates_random_offset_drift(tmp_path):
         assert ev2.ladder.get_elo('bot:sparky') == pytest.approx(669.14, abs=1e-6)
     finally:
         ev2.close()
+
+
+@pytest.mark.unittest
+def test_canonical_arena_ladder_auto_resolution_and_map_seed_guard(tmp_path, monkeypatch):
+    """Verify 'auto' mirrors the canonical 6p galcon-bot-arena ladder on random maps,
+    skips it on fixed single-map configs (map_seed >= 0) in favor of seed-specific pools,
+    and registers newly added arena bots on AsyncEloEvaluator resume.
+    """
+    import json
+    from lzero.entry.async_split.elo_anchors import (
+        resolve_canonical_arena_ladder,
+        resolve_fixed_anchor_elos,
+    )
+    from lzero.entry.async_split.elo_evaluator import _parse_anchor_bots
+    from zoo.board_games.galcon.envs.rule_bot import default_galcon_anchor_bots
+
+    env_cfg_6p = {
+        'num_planets': 6,
+        'grid_max_x': 100.0,
+        'grid_max_y': 100.0,
+        'grid_square_size': 25.0,
+        'neutral_min_cost': 0,
+        'neutral_max_cost': 10,
+        'neutral_min_production': 15,
+        'neutral_max_production': 100,
+        'fleet_speed': 40.0,
+        'tick_seconds': 0.25,
+        'max_episode_steps': 100,
+        'enable_fleet_redirection': False,
+        'send_ratio': 0.5,
+        'map_seed': None,
+    }
+
+    canon = resolve_canonical_arena_ladder(env_cfg_6p)
+    assert canon is not None
+    assert canon.path.name == 'g2_200x200_6p_sym_ns0-10_np15-100_t100_noredir.json'
+
+    fixed_elos, src = resolve_fixed_anchor_elos('auto', env_cfg=env_cfg_6p)
+    assert src == str(canon.path)
+    assert fixed_elos == canon.fixed_elos()
+    assert fixed_elos['bot:random'] == pytest.approx(0.0, abs=1e-6)
+    assert 'bot:hivemind' in fixed_elos
+    assert 'bot:wafflenn' in fixed_elos
+
+    expected_bots = canon.playable_bot_names(include_pass=False, include_mcts=True)
+    assert default_galcon_anchor_bots(include_all=False, env_cfg=env_cfg_6p) == expected_bots
+    assert _parse_anchor_bots('auto', env_cfg=env_cfg_6p) == expected_bots
+
+    # Fixed single-map config (map_seed >= 0) must NOT silently lock random-map arena Elos.
+    env_cfg_1map = dict(env_cfg_6p, map_seed=2)
+    assert resolve_canonical_arena_ladder(env_cfg_1map) is None
+
+    monkeypatch.setenv('GALCON_BENCHMARK_POOL_DIR', str(tmp_path))
+    empty_elos, empty_src = resolve_fixed_anchor_elos('auto', env_cfg=env_cfg_1map)
+    assert empty_elos == {}
+    assert empty_src is None
+
+    # If a seed-specific benchmark_pool.json exists, 'auto' loads it cleanly.
+    seed_pool = tmp_path / '6p_8x8_noredir_t100_seed2' / 'benchmark_pool.json'
+    seed_pool.parent.mkdir(parents=True)
+    seed_pool.write_text(
+        json.dumps(
+            {
+                'rungs': [
+                    {'rung_id': 'bot:random', 'kind': 'bot', 'elo': 0.0},
+                    {'rung_id': 'bot:waffleopt', 'kind': 'bot', 'elo': 612.5},
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    seed_elos, seed_src = resolve_fixed_anchor_elos('auto', env_cfg=env_cfg_1map)
+    assert seed_src == str(seed_pool)
+    assert seed_elos == {'bot:random': 0.0, 'bot:waffleopt': 612.5}
+
+    # Verify AsyncEloEvaluator registers newly added anchor bots when resuming an older state.
+    cfg_pair = _make_tiny_galcon_async_cfg()
+    run_dir = tmp_path / 'elo_resume_new_anchor'
+    dirs = AsyncSplitDirs.from_root(run_dir)
+    dirs.ensure_exists()
+    ev1 = AsyncEloEvaluator(
+        input_cfg=cfg_pair,
+        run_dir=run_dir,
+        seed=0,
+        device='cpu',
+        evaluator_env_num=1,
+        games_per_opponent=2,
+        opponents_per_eval=2,
+        anchor_bots='random,expand',
+        benchmark_pool='none',
+    )
+    try:
+        assert 'bot:hivemind' not in ev1.ladder.players
+        ev1._save_state()
+    finally:
+        ev1.close()
+
+    ev2 = AsyncEloEvaluator(
+        input_cfg=cfg_pair,
+        run_dir=run_dir,
+        seed=0,
+        device='cpu',
+        evaluator_env_num=1,
+        games_per_opponent=2,
+        opponents_per_eval=2,
+        anchor_bots='random,expand,hivemind',
+        benchmark_pool='none',
+        resume=True,
+    )
+    try:
+        assert 'bot:hivemind' in ev2.ladder.players
+        assert ev2.ladder.players['bot:hivemind'].kind == 'bot'
+    finally:
+        ev2.close()

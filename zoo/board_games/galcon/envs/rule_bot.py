@@ -72,15 +72,35 @@ from zoo.board_games.galcon.envs.mcts_bot import GalconMCTSBot, GalconMCTSSearch
 _PREFERRED_ARENA_ANCHORS = ('random', 'expand', 'sparky', 'waffleopt', 'wafflenn', 'hivemind')
 
 
-def default_galcon_anchor_bots(include_all: bool = False):
+def default_galcon_anchor_bots(include_all: bool = False, env_cfg=None):
     """Return default Galcon anchor bots dynamically from ``galcon_bot_arena``.
 
     Always puts ``'random'`` first so ``bot:random`` remains the 0.0 Elo origin.
-    When ``include_all=False`` (default), returns the curated strength-spanning ladder
-    available in ``galcon_bot_arena.bots.list_bots()`` (e.g. random, expand, sparky,
-    waffleopt, wafflenn, hivemind). When ``include_all=True``, returns every registered
-    bot in ``galcon_bot_arena`` except ``'pass'`` and ``'mcts'``.
+    When ``env_cfg`` matches a canonical ladder in ``galcon-bot-arena/ladders/`` and
+    ``include_all=False``, inherits the exact calibrated playable bot roster from that
+    canonical ladder so LightZero never overrides or drops bots calibrated in
+    ``galcon-bot-arena``. When ``include_all=True`` (or no ladder matches), returns all
+    registered bots in ``galcon_bot_arena.bots.list_bots()`` except ``'pass'``.
     """
+    map_seed = env_cfg.get('map_seed', None) if isinstance(env_cfg, dict) else getattr(env_cfg, 'map_seed', None)
+    has_fixed_map_seed = map_seed is not None and int(map_seed) >= 0
+    if env_cfg is not None and not include_all and not has_fixed_map_seed:
+        try:
+            from galcon_bot_arena.ladders import (
+                find_ladder_for_config,
+                load_canonical_ladder,
+                sim_config_from_lightzero_env_cfg,
+            )
+
+            matched = find_ladder_for_config(sim_config_from_lightzero_env_cfg(env_cfg))
+            if matched is not None:
+                canon = load_canonical_ladder(matched)
+                bots = canon.playable_bot_names(include_pass=False, include_mcts=True)
+                if bots:
+                    return bots
+        except Exception:
+            pass
+
     try:
         from galcon_bot_arena.bots import list_bots as _arena_list_bots
         avail = [str(b).strip().lower() for b in _arena_list_bots()]
@@ -89,17 +109,17 @@ def default_galcon_anchor_bots(include_all: bool = False):
 
     if avail:
         avail_set = set(avail)
-        if include_all:
-            ordered = ['random'] if 'random' in avail_set else []
-            for b in avail:
-                if b not in ('pass', 'mcts', 'random'):
-                    ordered.append(b)
-            if ordered:
-                return ordered
-        else:
-            ordered = [b for b in _PREFERRED_ARENA_ANCHORS if b in avail_set]
-            if ordered:
-                return ordered
+        ordered = [b for b in _PREFERRED_ARENA_ANCHORS if b in avail_set]
+        seen = set(ordered)
+        if 'random' in avail_set and 'random' not in seen:
+            ordered.insert(0, 'random')
+            seen.add('random')
+        for b in avail:
+            if b not in ('pass', 'random') and b not in seen:
+                ordered.append(b)
+                seen.add(b)
+        if ordered:
+            return ordered
 
     if HAS_CPP_BOTS:
         return ['random', 'expand', 'sparky', 'waffleopt']

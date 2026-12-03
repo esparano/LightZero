@@ -57,10 +57,16 @@ def _default_anchor_bots_for_env(
     include_all: bool = False,
 ) -> List[str]:
     env_id = str(env_cfg.get('env_id', '')).lower() if isinstance(env_cfg, dict) else ''
-    if env_id == 'galcon':
+    env_type = str(env_cfg.get('type', '')).lower() if isinstance(env_cfg, dict) else ''
+    is_galcon = (
+        'galcon' in env_id
+        or 'galcon' in env_type
+        or (isinstance(env_cfg, dict) and 'num_planets' in env_cfg and 'grid_max_x' in env_cfg)
+    )
+    if is_galcon:
         try:
             from zoo.board_games.galcon.envs.rule_bot import default_galcon_anchor_bots
-            return list(default_galcon_anchor_bots(include_all=include_all))
+            return list(default_galcon_anchor_bots(include_all=include_all, env_cfg=env_cfg))
         except Exception:
             pass
         return ['random', 'mcts:16']
@@ -180,6 +186,7 @@ class AsyncEloEvaluator:
             self._bot_players: Dict[str, EnvBotMatchPlayer] = {}
 
             parsed_anchors = _parse_anchor_bots(anchor_bots, env_cfg=self.cfg.env)
+            self._parsed_anchor_bots = list(parsed_anchors)
             self.fixed_anchor_elos, self.benchmark_pool_source = resolve_fixed_anchor_elos(
                 benchmark_pool=benchmark_pool,
                 env_cfg=self.cfg.env,
@@ -261,6 +268,19 @@ class AsyncEloEvaluator:
                 self.fixed_anchor_elos = {
                     str(k): float(v) for k, v in state['fixed_anchor_elos'].items()
                 }
+            # Ensure any newly calibrated arena bots from galcon-bot-arena are registered on resume.
+            for bot_name in getattr(self, '_parsed_anchor_bots', ()):
+                pid = f'bot:{bot_name}'
+                if pid not in self.ladder.players:
+                    self.ladder.register_player(
+                        PlayerEntry(
+                            player_id=pid,
+                            kind='bot',
+                            bot_type=bot_name,
+                            is_anchor=(pid == self.ladder.anchor_id),
+                            active=True,
+                        )
+                    )
             if self.fixed_anchor_elos:
                 apply_fixed_anchors_to_ladder(self.ladder, self.fixed_anchor_elos)
             else:
