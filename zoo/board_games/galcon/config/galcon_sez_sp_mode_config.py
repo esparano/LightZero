@@ -119,7 +119,7 @@ galcon_sez_config = dict(
             continuous_action_space=False,
             num_of_sampled_actions=K,
             downsample=False,
-            self_supervised_learning_loss=True,
+            self_supervised_learning_loss=False,
             # TODO: bump this up to ~4+ to make sure info from one side of the board can reach the other. 3x3 conv on an 8x8 board needs more res blocks to reach the other side.
             num_res_blocks=4,
             num_channels=64,

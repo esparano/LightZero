@@ -105,3 +105,16 @@ class TestGalconConfigValidation:
         assert expected_c == 56
         assert int(cfg.policy.model.image_channel) == expected_c
         assert int(cfg.policy.model.observation_shape[0]) == expected_c
+
+    @pytest.mark.parametrize(
+        'module_path',
+        [
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE_1map',
+            'zoo.board_games.galcon.config.galcon_sez_bot_mode_config',
+        ],
+    )
+    def test_all_galcon_configs_default_no_ssl(self, module_path):
+        mod = importlib.import_module(module_path)
+        assert mod.main_config.policy.model.self_supervised_learning_loss is False
