@@ -1390,3 +1390,55 @@ def test_canonical_arena_ladder_auto_resolution_and_map_seed_guard(tmp_path, mon
         assert ev2.ladder.players['bot:hivemind'].kind == 'bot'
     finally:
         ev2.close()
+
+
+@pytest.mark.unittest
+def test_galcon_arena_bot_passes_exact_elapsed_tick_to_sim():
+    """Verify GalconArenaBot passes env._step_count directly as sim.tick (not // 2)
+    so arena bots (wafflenn, hivemind) observe true elapsed physics time (tick * tick_dt).
+    """
+    from zoo.board_games.galcon.envs.galcon_env import GalconEnv
+    from zoo.board_games.galcon.envs.rule_bot import GalconArenaBot
+
+    env_cfg = dict(GalconEnv.default_config())
+    env_cfg.update(
+        dict(
+            num_planets=6,
+            grid_max_x=100.0,
+            grid_max_y=100.0,
+            grid_square_size=25.0,
+            max_episode_steps=20,
+            map_seed=7,
+            battle_mode='self_play_mode',
+            use_cpp_sim=True,
+        )
+    )
+    env = GalconEnv(env_cfg)
+    env.reset()
+
+    observed = []
+
+    class _SpyBot:
+        def reset(self):
+            pass
+
+        def act(self, sim, player):
+            observed.append((int(player), int(sim.tick), int(sim.max_ticks)))
+            return []
+
+    adapter = GalconArenaBot(env, bot_type='pass')
+    adapter._bots = {1: _SpyBot(), 2: _SpyBot()}
+    adapter._last_step = {}
+
+    # Step 0 (P1) -> tick 0, Step 1 (P2) -> tick 1, Step 2 (P1) -> tick 2, Step 3 (P2) -> tick 3
+    for expected_step in range(4):
+        act = adapter.get_action()
+        assert act == int(env.pass_action)
+        env.step(act)
+
+    assert observed == [
+        (1, 0, 20),
+        (2, 1, 20),
+        (1, 2, 20),
+        (2, 3, 20),
+    ]

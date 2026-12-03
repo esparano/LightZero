@@ -205,6 +205,7 @@ class GalconArenaBot:
             )
             for f in env.fleets
         ]
+        step_count = int(getattr(env, '_step_count', 0))
         sim = GalconSim(
             arena_planets,
             arena_fleets,
@@ -213,11 +214,10 @@ class GalconArenaBot:
             fleet_speed=float(env.fleet_speed),
             tick_dt=float(env.tick_seconds),
             max_ticks=int(env.max_episode_steps),
-            tick=int(getattr(env, '_step_count', 0)) // 2,
+            tick=step_count,
             allow_redirect=bool(env.enable_fleet_redirection),
             use_cpp=False,
         )
-        step_count = int(getattr(env, '_step_count', 0))
         bot = self._get_bot(player, step_count)
         orders = bot.act(sim, player)
         if not orders:
