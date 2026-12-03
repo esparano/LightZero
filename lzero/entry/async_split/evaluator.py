@@ -76,6 +76,7 @@ class AsyncEvaluator:
         elo_periodic_promote_every: int = 0,
         elo_anchor_bots: Optional[Sequence[str] | str] = None,
         elo_prior_draws: float = 0.1,
+        elo_benchmark_pool: Optional[str] = 'auto',
     ) -> None:
         if eval_mode not in {'bot', 'elo_ladder', 'both'}:
             raise ValueError(f"eval_mode must be 'bot', 'elo_ladder', or 'both', got {eval_mode!r}")
@@ -111,6 +112,7 @@ class AsyncEvaluator:
                     periodic_promote_every=elo_periodic_promote_every,
                     anchor_bots=elo_anchor_bots,
                     prior_draws=elo_prior_draws,
+                    benchmark_pool=elo_benchmark_pool,
                     num_simulations=num_simulations,
                     min_iter_gap=min_iter_gap,
                     poll_interval=poll_interval,

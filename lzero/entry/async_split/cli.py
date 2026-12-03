@@ -247,11 +247,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument(
         '--elo-anchor-bots',
-        default='random,expand,sparky,waffleopt',
+        default='auto',
         help=(
-            "Comma-separated anchor bots (first is pinned to 0.0 Elo; supports mcts/mcts:<sims> "
-            "and C++ bots waffle, waffleopt, sparky, sparkyn, greedy, expand, pressure, arcade, counter; "
-            "default 'random,expand,sparky,waffleopt')."
+            "Comma-separated anchor bots, 'auto' (curated galcon_bot_arena defaults including "
+            "random, expand, sparky, waffleopt, wafflenn, hivemind), or 'all' (all registered "
+            "galcon_bot_arena bots; first is pinned to 0.0 Elo)."
         ),
     )
     p_eval.add_argument(
@@ -259,6 +259,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.1,
         help='Per-pair virtual draw prior for Bradley-Terry MLE (keeps 100%/0% sweeps finite).',
+    )
+    p_eval.add_argument(
+        '--elo-benchmark-pool',
+        default='auto',
+        help=(
+            "Calibrated fixed-anchor benchmark pool JSON path, 'auto' (auto-load ruleset-matched "
+            "benchmark_pool.json to prevent anchor Elo drift), or 'none' (pin only bot:random=0.0)."
+        ),
     )
 
     # --- tournament ---
@@ -293,11 +301,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tourn.add_argument(
         '--anchor-bots',
-        default='random,expand,sparky,waffleopt',
+        default='auto',
         help=(
-            "Comma-separated anchor bots (first is pinned to 0.0 Elo; supports mcts/mcts:<sims> "
-            "and C++ bots waffle, waffleopt, sparky, sparkyn, greedy, expand, pressure, arcade, counter; "
-            "default 'random,expand,sparky,waffleopt')."
+            "Comma-separated anchor bots, 'auto' (curated galcon_bot_arena defaults including "
+            "random, expand, sparky, waffleopt, wafflenn, hivemind), or 'all' (all registered "
+            "galcon_bot_arena bots; first is pinned to 0.0 Elo)."
         ),
     )
     p_tourn.add_argument(
@@ -328,6 +336,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tourn.add_argument('--env-num', type=int, default=None, help='Parallel environments for batched MCTS.')
     p_tourn.add_argument('--num-simulations', type=int, default=None, help='Override MCTS num_simulations.')
     p_tourn.add_argument('--prior-draws', type=float, default=0.1, help='Bradley-Terry per-pair virtual draw prior.')
+    p_tourn.add_argument(
+        '--benchmark-pool',
+        default='auto',
+        help=(
+            "Calibrated fixed-anchor benchmark pool JSON path, 'auto' (auto-load ruleset-matched "
+            "benchmark_pool.json), or 'none' (pin only bot:random=0.0)."
+        ),
+    )
     p_tourn.add_argument(
         '--resume',
         action='store_true',
@@ -409,8 +425,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument('--elo-promotion-win-rate', type=float, default=0.55)
     p_launch.add_argument('--elo-promotion-margin', type=float, default=50.0)
     p_launch.add_argument('--elo-periodic-promote-every', type=int, default=0)
-    p_launch.add_argument('--elo-anchor-bots', default='random,expand,sparky,waffleopt')
+    p_launch.add_argument('--elo-anchor-bots', default='auto')
     p_launch.add_argument('--elo-prior-draws', type=float, default=0.1)
+    p_launch.add_argument('--elo-benchmark-pool', default='auto')
     p_launch.add_argument('--eval-min-iter-gap', type=int, default=500)
     p_launch.add_argument('--no-evaluator', action='store_true')
     p_launch.add_argument('--env-manager', default=None, choices=['base', 'subprocess'])
@@ -698,6 +715,7 @@ def _run_launch(args: argparse.Namespace) -> int:
                     '--elo-periodic-promote-every', str(args.elo_periodic_promote_every),
                     '--elo-anchor-bots', str(args.elo_anchor_bots),
                     '--elo-prior-draws', str(args.elo_prior_draws),
+                    '--elo-benchmark-pool', str(args.elo_benchmark_pool),
                 ]
             if args.env_manager is not None:
                 eval_cmd += ['--env-manager', args.env_manager]
@@ -812,6 +830,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             elo_periodic_promote_every=args.elo_periodic_promote_every,
             elo_anchor_bots=args.elo_anchor_bots,
             elo_prior_draws=args.elo_prior_draws,
+            elo_benchmark_pool=args.elo_benchmark_pool,
         )
         evaluator.run(max_evals=args.max_evals, max_idle_seconds=args.max_idle_seconds)
         return 0
@@ -862,6 +881,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             env_num=args.env_num,
             num_simulations=args.num_simulations,
             prior_draws=args.prior_draws,
+            benchmark_pool=args.benchmark_pool,
             resume=args.resume,
             write_tb=args.write_tb,
         )

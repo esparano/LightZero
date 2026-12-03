@@ -980,13 +980,22 @@ def test_cli_parses_elo_evaluator_launch_and_tournament_args():
 
 @pytest.mark.unittest
 def test_head_to_head_and_elo_evaluator_support_mcts_anchor_bot(tmp_path):
-    """Verify default Galcon C++ anchors (random, expand, sparky, waffleopt) and explicit MCTS anchors
-    (mcts:<sims>) work in HeadToHeadRunner, AsyncEloEvaluator, and CLI defaults.
+    """Verify default galcon_bot_arena anchors (including wafflenn & hivemind) and explicit MCTS
+    anchors (mcts:<sims>) work in HeadToHeadRunner, AsyncEloEvaluator, and CLI defaults.
     """
+    from zoo.board_games.galcon.envs.rule_bot import default_galcon_anchor_bots
+
     parser = build_parser()
-    assert parser.parse_args(['evaluator']).elo_anchor_bots == 'random,expand,sparky,waffleopt'
-    assert parser.parse_args(['launch']).elo_anchor_bots == 'random,expand,sparky,waffleopt'
-    assert parser.parse_args(['tournament']).anchor_bots == 'random,expand,sparky,waffleopt'
+    assert parser.parse_args(['evaluator']).elo_anchor_bots == 'auto'
+    assert parser.parse_args(['launch']).elo_anchor_bots == 'auto'
+    assert parser.parse_args(['tournament']).anchor_bots == 'auto'
+    assert parser.parse_args(['evaluator']).elo_benchmark_pool == 'auto'
+    assert parser.parse_args(['launch']).elo_benchmark_pool == 'auto'
+    assert parser.parse_args(['tournament']).benchmark_pool == 'auto'
+
+    expected_defaults = default_galcon_anchor_bots(include_all=False)
+    assert expected_defaults[:4] == ['random', 'expand', 'sparky', 'waffleopt']
+    assert 'wafflenn' in expected_defaults
 
     cfg_pair = _make_tiny_galcon_async_cfg()
     cfg_pair[0].env.max_episode_steps = 12
@@ -1015,12 +1024,12 @@ def test_head_to_head_and_elo_evaluator_support_mcts_anchor_bot(tmp_path):
         device='cpu',
         evaluator_env_num=2,
         games_per_opponent=2,
-        opponents_per_eval=4,
-        max_ladder_size=4,
+        opponents_per_eval=len(expected_defaults),
+        max_ladder_size=len(expected_defaults),
         min_iter_gap=0,
     )
     try:
-        assert elo_eval.ladder.anchor_bot_types == ['random', 'expand', 'sparky', 'waffleopt']
+        assert elo_eval.ladder.anchor_bot_types == expected_defaults
         assert elo_eval.ladder.anchor_id == 'bot:random'
         publish_weights(
             dirs.latest_weights_path,
@@ -1031,7 +1040,7 @@ def test_head_to_head_and_elo_evaluator_support_mcts_anchor_bot(tmp_path):
         res = elo_eval.eval_once_if_updated()
         assert res is not None
         opps_played = {m['opponent_id'] for m in res['matches']}
-        assert {'bot:random', 'bot:expand', 'bot:sparky', 'bot:waffleopt'}.issubset(opps_played)
+        assert {'bot:random', 'bot:expand', 'bot:sparky', 'bot:waffleopt', 'bot:wafflenn'}.issubset(opps_played)
     finally:
         elo_eval.close()
 
@@ -1040,6 +1049,7 @@ def test_head_to_head_and_elo_evaluator_support_mcts_anchor_bot(tmp_path):
     assert 'elo_iter/win_rate_vs_bot_expand' in tb_tags
     assert 'elo_iter/win_rate_vs_bot_sparky' in tb_tags
     assert 'elo_iter/win_rate_vs_bot_waffleopt' in tb_tags
+    assert 'elo_iter/win_rate_vs_bot_wafflenn' in tb_tags
 
 
 @pytest.mark.unittest
@@ -1095,3 +1105,174 @@ def test_elo_evaluator_and_tournament_use_eval_only_policies(tmp_path):
     finally:
         t.close()
 
+
+@pytest.mark.unittest
+def test_galcon_arena_bot_adapter_wafflenn_and_all_anchors():
+    """Verify GalconArenaBot wraps wafflenn/wafflenn_main/hivemind and _parse_anchor_bots supports auto/all."""
+    from lzero.entry.async_split.elo_evaluator import _parse_anchor_bots
+    from zoo.board_games.galcon.envs.galcon_env import GalconEnv
+    from zoo.board_games.galcon.envs.rule_bot import GalconArenaBot, build_galcon_bot
+
+    env_cfg = dict(GalconEnv.default_config())
+    env_cfg.update(
+        dict(
+            num_planets=6,
+            grid_max_x=100.0,
+            grid_max_y=100.0,
+            grid_square_size=25.0,
+            max_episode_steps=20,
+            map_seed=7,
+            battle_mode='self_play_mode',
+            use_cpp_sim=True,
+        )
+    )
+    env = GalconEnv(env_cfg)
+    for bot_name in ('wafflenn', 'wafflenn_main', 'hivemind'):
+        bot = build_galcon_bot(env, bot_name)
+        assert isinstance(bot, GalconArenaBot)
+        env.reset()
+        bot.reset()
+        legal = set(env.legal_actions)
+        act = bot.get_action()
+        assert act in legal
+
+    with pytest.raises(ValueError, match='Unsupported Galcon bot_action_type'):
+        build_galcon_bot(env, 'nonexistent_bot_xyz')
+
+    auto_anchors = _parse_anchor_bots('auto', env_cfg=env_cfg)
+    all_anchors = _parse_anchor_bots('all', env_cfg=env_cfg)
+    assert auto_anchors[0] == 'random'
+    assert 'wafflenn' in auto_anchors
+    assert all_anchors[0] == 'random'
+    assert 'pass' not in all_anchors
+    assert set(auto_anchors).issubset(set(all_anchors))
+
+
+@pytest.mark.unittest
+def test_fixed_anchor_bt_solver_eliminates_random_offset_drift(tmp_path):
+    """Locking calibrated multi-anchor bot Elos prevents early bot:random variance from shifting
+    strong checkpoints by +/-100 Elo across separate runs, and persists cleanly across resume.
+    """
+    import json
+    from lzero.entry.async_split.elo_anchors import (
+        apply_fixed_anchors_to_ladder,
+        fit_bradley_terry_elo_fixed_anchors,
+        galcon_ruleset_slug,
+        resolve_fixed_anchor_elos,
+    )
+    from lzero.worker.elo_rating import EloLadder, MatchRecord, fit_bradley_terry_elo
+
+    fixed_map = {
+        'bot:random': 0.0,
+        'bot:expand': 174.3,
+        'bot:sparky': 669.14,
+        'bot:waffleopt': 742.01,
+    }
+    players = ['bot:random', 'bot:expand', 'bot:sparky', 'bot:waffleopt', 'iter_0', 'iter_100k']
+
+    # Run A vs Run B differ ONLY by 1 game in iter_0 vs bot:random (6-2 vs 5-3) while both
+    # tie bot:waffleopt 8-8 at iter_100k (true Elo = 742.01).
+    matches_a = [
+        MatchRecord('iter_0', 'bot:random', wins_a=6, draws=0, losses_a=2),
+        MatchRecord('iter_0', 'bot:expand', wins_a=1, draws=0, losses_a=7),
+        MatchRecord('iter_100k', 'bot:expand', wins_a=8, draws=0, losses_a=0),
+        MatchRecord('iter_100k', 'bot:waffleopt', wins_a=8, draws=0, losses_a=8),
+    ]
+    matches_b = [
+        MatchRecord('iter_0', 'bot:random', wins_a=5, draws=0, losses_a=3),
+        MatchRecord('iter_0', 'bot:expand', wins_a=0, draws=0, losses_a=8),
+        MatchRecord('iter_100k', 'bot:expand', wins_a=8, draws=0, losses_a=0),
+        MatchRecord('iter_100k', 'bot:waffleopt', wins_a=8, draws=0, losses_a=8),
+    ]
+
+    # Single-anchor (unfixed): bot:waffleopt & iter_100k drift massively between Run A and Run B.
+    free_a = fit_bradley_terry_elo(players, matches_a, anchor_id='bot:random', anchor_elo=0.0)
+    free_b = fit_bradley_terry_elo(players, matches_b, anchor_id='bot:random', anchor_elo=0.0)
+    assert abs(free_a['iter_100k'].elo - free_b['iter_100k'].elo) > 50.0
+
+    # Multi-anchor (fixed): bot:waffleopt stays pinned at 742.01 (std=0.0) and iter_100k matches!
+    fix_a = fit_bradley_terry_elo_fixed_anchors(players, matches_a, fixed_map, anchor_id='bot:random')
+    fix_b = fit_bradley_terry_elo_fixed_anchors(players, matches_b, fixed_map, anchor_id='bot:random')
+    assert fix_a['bot:waffleopt'].elo == pytest.approx(742.01, abs=1e-6)
+    assert fix_a['bot:waffleopt'].elo_std == 0.0
+    assert fix_b['bot:waffleopt'].elo == pytest.approx(742.01, abs=1e-6)
+    assert abs(fix_a['iter_100k'].elo - fix_b['iter_100k'].elo) < 1.0
+    assert fix_a['iter_100k'].elo == pytest.approx(742.01, abs=15.0)
+
+    # Verify benchmark_pool.json loading & ruleset slug matching
+    pool_json = tmp_path / '6p_8x8_noredir_t100' / 'benchmark_pool.json'
+    pool_json.parent.mkdir(parents=True)
+    pool_json.write_text(
+        json.dumps(
+            {
+                'rungs': [
+                    {'rung_id': 'bot:random', 'kind': 'bot', 'elo': 0.0},
+                    {'rung_id': 'bot:expand', 'kind': 'bot', 'elo': 174.3},
+                    {'rung_id': 'bot:sparky', 'kind': 'bot', 'elo': 669.14},
+                    {'rung_id': 'bot:waffleopt', 'kind': 'bot', 'elo': 742.01},
+                    {'rung_id': 'ref:sgaz_120k', 'kind': 'minizero', 'elo': 1226.8},
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    sample_env_cfg = {
+        'env_id': 'Galcon',
+        'num_planets': 6,
+        'grid_max_x': 100.0,
+        'grid_max_y': 100.0,
+        'grid_square_size': 25.0,
+        'enable_fleet_redirection': False,
+        'max_episode_steps': 100,
+        'send_ratio': 0.5,
+        'map_seed': None,
+    }
+    assert galcon_ruleset_slug(sample_env_cfg) == '6p_8x8_noredir_t100'
+    # Real LightZero Galcon configs omit env_id from main_config.env (type lives in create_config.env).
+    sample_no_id = {k: v for k, v in sample_env_cfg.items() if k != 'env_id'}
+    assert galcon_ruleset_slug(sample_no_id) == '6p_8x8_noredir_t100'
+    assert galcon_ruleset_slug({'env_id': 'tictactoe'}) is None
+    loaded, src = resolve_fixed_anchor_elos(str(pool_json), env_cfg=sample_env_cfg)
+    assert loaded == fixed_map
+    assert src == str(pool_json)
+
+    # Verify AsyncEloEvaluator loads fixed anchors and preserves them on resume
+    cfg_pair = _make_tiny_galcon_async_cfg()
+    run_dir = tmp_path / 'elo_fixed_resume'
+    dirs = AsyncSplitDirs.from_root(run_dir)
+    dirs.ensure_exists()
+    ev1 = AsyncEloEvaluator(
+        input_cfg=cfg_pair,
+        run_dir=run_dir,
+        seed=0,
+        device='cpu',
+        evaluator_env_num=1,
+        games_per_opponent=2,
+        opponents_per_eval=2,
+        anchor_bots='random,expand,sparky,waffleopt',
+        benchmark_pool=str(pool_json),
+    )
+    try:
+        assert ev1.ladder.get_elo('bot:waffleopt') == pytest.approx(742.01, abs=1e-6)
+        assert ev1.ladder.get_elo('bot:sparky') == pytest.approx(669.14, abs=1e-6)
+        ev1._save_state()
+    finally:
+        ev1.close()
+
+    ev2 = AsyncEloEvaluator(
+        input_cfg=cfg_pair,
+        run_dir=run_dir,
+        seed=0,
+        device='cpu',
+        evaluator_env_num=1,
+        games_per_opponent=2,
+        opponents_per_eval=2,
+        anchor_bots='random,expand,sparky,waffleopt',
+        benchmark_pool='none',
+        resume=True,
+    )
+    try:
+        assert ev2.ladder.get_elo('bot:waffleopt') == pytest.approx(742.01, abs=1e-6)
+        assert ev2.ladder.get_elo('bot:sparky') == pytest.approx(669.14, abs=1e-6)
+    finally:
+        ev2.close()

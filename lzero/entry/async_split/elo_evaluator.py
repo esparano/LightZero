@@ -36,6 +36,7 @@ from lzero.worker.head_to_head import (
     PolicyMatchPlayer,
 )
 
+from .elo_anchors import apply_fixed_anchors_to_ladder, resolve_fixed_anchor_elos
 from .io_utils import (
     AsyncSplitDirs,
     WeightWatcher,
@@ -51,13 +52,15 @@ def _ding_exp_name(root_dir: Path) -> str:
     return os.path.relpath(str(root_dir), os.getcwd())
 
 
-def _default_anchor_bots_for_env(env_cfg: Optional[Dict[str, Any]]) -> List[str]:
+def _default_anchor_bots_for_env(
+    env_cfg: Optional[Dict[str, Any]],
+    include_all: bool = False,
+) -> List[str]:
     env_id = str(env_cfg.get('env_id', '')).lower() if isinstance(env_cfg, dict) else ''
     if env_id == 'galcon':
         try:
-            from zoo.board_games.galcon.envs.cpp_bots import HAS_CPP_BOTS
-            if HAS_CPP_BOTS:
-                return ['random', 'expand', 'sparky', 'waffleopt']
+            from zoo.board_games.galcon.envs.rule_bot import default_galcon_anchor_bots
+            return list(default_galcon_anchor_bots(include_all=include_all))
         except Exception:
             pass
         return ['random', 'mcts:16']
@@ -68,14 +71,22 @@ def _parse_anchor_bots(
     anchor_bots: Optional[Sequence[str] | str],
     env_cfg: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    default_bots = _default_anchor_bots_for_env(env_cfg)
     if anchor_bots is None:
-        return default_bots
+        return _default_anchor_bots_for_env(env_cfg, include_all=False)
     if isinstance(anchor_bots, str):
-        items = [s.strip() for s in anchor_bots.split(',') if s.strip()]
-        return items if items else default_bots
+        raw = anchor_bots.strip()
+        if not raw or raw.lower() == 'auto':
+            return _default_anchor_bots_for_env(env_cfg, include_all=False)
+        if raw.lower() == 'all':
+            return _default_anchor_bots_for_env(env_cfg, include_all=True)
+        items = [s.strip() for s in raw.split(',') if s.strip()]
+        return items if items else _default_anchor_bots_for_env(env_cfg, include_all=False)
     items = [str(s).strip() for s in anchor_bots if str(s).strip()]
-    return items if items else default_bots
+    if len(items) == 1 and items[0].lower() == 'auto':
+        return _default_anchor_bots_for_env(env_cfg, include_all=False)
+    if len(items) == 1 and items[0].lower() == 'all':
+        return _default_anchor_bots_for_env(env_cfg, include_all=True)
+    return items if items else _default_anchor_bots_for_env(env_cfg, include_all=False)
 
 
 class AsyncEloEvaluator:
@@ -96,6 +107,8 @@ class AsyncEloEvaluator:
         periodic_promote_every: int = 0,
         anchor_bots: Optional[Sequence[str] | str] = None,
         prior_draws: float = 0.1,
+        benchmark_pool: Optional[str] = 'auto',
+        fixed_anchor_elos: Optional[Dict[str, float]] = None,
         num_simulations: Optional[int] = None,
         min_iter_gap: int = 0,
         poll_interval: float = 2.0,
@@ -167,6 +180,11 @@ class AsyncEloEvaluator:
             self._bot_players: Dict[str, EnvBotMatchPlayer] = {}
 
             parsed_anchors = _parse_anchor_bots(anchor_bots, env_cfg=self.cfg.env)
+            self.fixed_anchor_elos, self.benchmark_pool_source = resolve_fixed_anchor_elos(
+                benchmark_pool=benchmark_pool,
+                env_cfg=self.cfg.env,
+                fixed_anchor_elos=fixed_anchor_elos,
+            )
             self.ladder = EloLadder(
                 anchor_bots=parsed_anchors,
                 anchor_elo=0.0,
@@ -177,6 +195,12 @@ class AsyncEloEvaluator:
                 periodic_promote_every=periodic_promote_every,
                 prior_draws=prior_draws,
             )
+            if self.fixed_anchor_elos:
+                apply_fixed_anchors_to_ladder(self.ladder, self.fixed_anchor_elos)
+                logging.info(
+                    f'[AsyncEloEvaluator] Locked calibrated anchor Elos from '
+                    f'{self.benchmark_pool_source}: {self.fixed_anchor_elos}'
+                )
 
             self.tb_logger = SummaryWriter(str(self.dirs.log_dir / 'elo_evaluator'))
             self.weight_watcher = WeightWatcher(self.dirs.latest_weights_path)
@@ -233,7 +257,14 @@ class AsyncEloEvaluator:
                             f'({player.ckpt_path}); marking inactive.'
                         )
                         player.active = False
-            self.ladder.fit_ratings()
+            if not self.fixed_anchor_elos and isinstance(state.get('fixed_anchor_elos'), dict):
+                self.fixed_anchor_elos = {
+                    str(k): float(v) for k, v in state['fixed_anchor_elos'].items()
+                }
+            if self.fixed_anchor_elos:
+                apply_fixed_anchors_to_ladder(self.ladder, self.fixed_anchor_elos)
+            else:
+                self.ladder.fit_ratings()
         logging.info(
             f'[AsyncEloEvaluator] Resumed Elo ladder state: '
             f'last_eval_iter={self._last_eval_iter}, num_evals={self._num_evals}, '
@@ -249,6 +280,9 @@ class AsyncEloEvaluator:
             'timestamp': time.time(),
             'ladder': self.ladder.to_dict(),
         }
+        if self.fixed_anchor_elos:
+            payload['fixed_anchor_elos'] = dict(self.fixed_anchor_elos)
+            payload['benchmark_pool_source'] = self.benchmark_pool_source
         try:
             atomic_json_save(payload, self.dirs.elo_state_path)
         except Exception as exc:

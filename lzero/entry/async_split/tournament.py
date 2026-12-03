@@ -39,6 +39,7 @@ from lzero.worker.head_to_head import (
     PolicyMatchPlayer,
 )
 
+from .elo_anchors import apply_fixed_anchors_to_ladder, resolve_fixed_anchor_elos
 from .elo_evaluator import _parse_anchor_bots
 from .io_utils import (
     atomic_json_save,
@@ -331,6 +332,8 @@ class OfflineTournament:
         env_num: Optional[int] = None,
         num_simulations: Optional[int] = None,
         prior_draws: float = 0.1,
+        benchmark_pool: Optional[str] = 'auto',
+        fixed_anchor_elos: Optional[Dict[str, float]] = None,
         resume: bool = False,
         write_tb: bool = False,
     ) -> None:
@@ -388,6 +391,11 @@ class OfflineTournament:
             self._bot_players: Dict[str, EnvBotMatchPlayer] = {}
 
             parsed_anchors = _parse_anchor_bots(anchor_bots, env_cfg=self._default_cfg.env)
+            self.fixed_anchor_elos, self.benchmark_pool_source = resolve_fixed_anchor_elos(
+                benchmark_pool=benchmark_pool,
+                env_cfg=self._default_cfg.env,
+                fixed_anchor_elos=fixed_anchor_elos,
+            )
             self.ladder = EloLadder(
                 anchor_bots=parsed_anchors,
                 anchor_elo=0.0,
@@ -398,6 +406,12 @@ class OfflineTournament:
             restored_existing = False
             if self.resume and self.state_path.is_file():
                 restored_existing = self._restore_state(requested_anchors=parsed_anchors)
+            if self.fixed_anchor_elos:
+                apply_fixed_anchors_to_ladder(self.ladder, self.fixed_anchor_elos)
+                logging.info(
+                    f'[OfflineTournament] Locked calibrated anchor Elos from '
+                    f'{self.benchmark_pool_source}: {self.fixed_anchor_elos}'
+                )
 
             existing_ckpt_ids = [
                 pid for pid, entry in self.ladder.players.items() if entry.kind == 'checkpoint'
