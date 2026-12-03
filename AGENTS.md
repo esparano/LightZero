@@ -30,7 +30,7 @@
   - Offload extra LightZero runs to Google Colab GPUs (Google AI Ultra Compute Units via `/home/evan/.local/bin/colab`, zero overage billing) using the shared runner in `galcon-bot-arena` (`python3 -m galcon_bot_arena.colab_runner` or `galcon-colab`):
     ```bash
     /home/evan/miniconda3/envs/lightzero/bin/python3 -m galcon_bot_arena.colab_runner run \
-      --backend lightzero --session lz-l4-dual --gpu L4,A100 \
+      --backend lightzero --session lz-l4-dual --gpu L4 \
       --repo-dir /home/evan/LightZero --sync-interval 300 --max-hours 22.5 \
       --sync-replay-buffer-on-exit \
       --run name=colab_a,config=/path/to/cfg.py,local_dir=/home/evan/LightZero/data_sez/colab_a,cpu_actors=3,gpu_actors=2,max_rr=0.038,compile_mode=reduce-overhead \
@@ -38,7 +38,7 @@
     ```
   - **Best bang-for-the-buck on L4 (`2.73 CU/hr`, 12 Xeon vCPUs, 22 GB VRAM):** Packing **2 independent `main_8` runs** on one L4 (`2 × [3C + 2G]`) saturates both CPU (~94%) and GPU (~82%) at ~`1.37 CU/hr` per run (`~217 envsteps/s`, `~8.8 iter/s` combined). Other measured rates: `A100` (`9.59 CU/hr`), `T4` (`1.32 CU/hr`), High-RAM CPU (`0.26 CU/hr`, 8 vCPUs).
   - **Crash & 24h cutoff protection:** Training runs detached on Colab while the local controller pulls incremental deltas (`ckpt/`, `weights/latest_weights.pt`, `elo_ladder/`, `log/`, skipping `segments/` and periodic `replay_buffer.pkl`) every `--sync-interval` seconds via atomic merge into `local_dir` (visible live on local TensorBoard `localhost:6006`). At `--max-hours 22.5` (or `Ctrl-C`), it sends `SIGTERM` for clean flush, runs a final sync, and calls `colab stop`. Add `--resume` to continue on a fresh Colab VM (or resume `local_dir` directly on the local RTX 5080).
-  - **Compute Unit guardrail:** Colab charges the full hourly rate while any VM is allocated (even at 0% GPU). Use `status`/`sync`/`stop` subcommands to manage active sessions and always verify `/home/evan/.local/bin/colab usage` reports `Active assignments: 0` when done.
+  - **Compute Unit guardrail:** Always default strictly to `--gpu L4` (`2.73 CU/hr`) — **never** use or fall back to higher-tier GPUs (`A100` `9.59 CU/hr`, `H100`, `G4`) unless the user explicitly asks. Colab charges the full hourly rate while any VM is allocated (even at 0% GPU). Use `status`/`sync`/`stop` subcommands to manage active sessions and always verify `/home/evan/.local/bin/colab usage` reports `Active assignments: 0` when done.
 
 ## 2. Regression Test Suite
 
