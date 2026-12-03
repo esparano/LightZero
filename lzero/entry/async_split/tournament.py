@@ -237,12 +237,16 @@ def _played_pair_counts(ladder: EloLadder) -> Dict[Tuple[str, str], int]:
 def plan_round_robin_pairs(
     player_ids: Sequence[str],
     played_counts: Dict[Tuple[str, str], int],
+    fixed_player_ids: Optional[Set[str]] = None,
 ) -> List[Tuple[str, str]]:
-    """Return all unordered pairs not yet played."""
+    """Return all unordered pairs not yet played (skipping pairs where both players are fixed)."""
+    fixed = fixed_player_ids if (fixed_player_ids and len(fixed_player_ids) >= 2) else set()
     pairs: List[Tuple[str, str]] = []
     for i in range(len(player_ids)):
         for j in range(i + 1, len(player_ids)):
             a, b = player_ids[i], player_ids[j]
+            if a in fixed and b in fixed:
+                continue
             if played_counts.get(_pair_key(a, b), 0) == 0:
                 pairs.append((a, b))
     return pairs
@@ -252,8 +256,10 @@ def plan_ladder_initial_pairs(
     ordered_player_ids: Sequence[str],
     anchor_id: str,
     played_counts: Dict[Tuple[str, str], int],
+    fixed_player_ids: Optional[Set[str]] = None,
 ) -> List[Tuple[str, str]]:
-    """Build a connected initial chain pairing adjacent players (and anchor -> first checkpoint)."""
+    """Build a connected initial chain pairing adjacent players (skipping fixed-vs-fixed pairs)."""
+    fixed = fixed_player_ids if (fixed_player_ids and len(fixed_player_ids) >= 2) else set()
     ids = list(ordered_player_ids)
     if anchor_id in ids:
         ids.remove(anchor_id)
@@ -263,6 +269,8 @@ def plan_ladder_initial_pairs(
     seen: Set[Tuple[str, str]] = set()
     for i in range(len(ids) - 1):
         a, b = ids[i], ids[i + 1]
+        if a in fixed and b in fixed:
+            continue
         key = _pair_key(a, b)
         if key not in seen and played_counts.get(key, 0) == 0:
             pairs.append((a, b))
@@ -275,18 +283,31 @@ def plan_swiss_round_pairs(
     player_ids: Sequence[str],
     played_counts: Dict[Tuple[str, str], int],
     require_member_of: Optional[Set[str]] = None,
+    fixed_player_ids: Optional[Set[str]] = None,
 ) -> List[Tuple[str, str]]:
     """Pair players with closest current Elo who have not yet played each other.
 
     If ``require_member_of`` is provided (e.g. newly added checkpoints during
     ``--resume``), only pairs containing at least one player in that set are
     scheduled so already-calibrated players are not redundantly re-matched.
+    If ``fixed_player_ids`` contains 2+ locked anchors, fixed-vs-fixed pairs are
+    never scheduled and free (non-fixed) players are prioritized so locked anchors
+    stay available to rate incoming checkpoints instead of pairing with each other.
     """
-    sorted_ids = sorted(player_ids, key=lambda pid: (-ladder.get_elo(pid), pid))
+    fixed = fixed_player_ids if (fixed_player_ids and len(fixed_player_ids) >= 2) else set()
+    effective_required: Optional[Set[str]]
     if require_member_of is not None:
-        # Prioritize players needing catch-up matches so they pick their closest unplayed partner first
-        ordered = [pid for pid in sorted_ids if pid in require_member_of] + [
-            pid for pid in sorted_ids if pid not in require_member_of
+        effective_required = set(require_member_of)
+    elif fixed:
+        effective_required = {pid for pid in player_ids if pid not in fixed}
+    else:
+        effective_required = None
+
+    sorted_ids = sorted(player_ids, key=lambda pid: (-ladder.get_elo(pid), pid))
+    if effective_required is not None:
+        # Prioritize required players so they pick their closest unplayed partner first
+        ordered = [pid for pid in sorted_ids if pid in effective_required] + [
+            pid for pid in sorted_ids if pid not in effective_required
         ]
     else:
         ordered = list(sorted_ids)
@@ -296,13 +317,15 @@ def plan_swiss_round_pairs(
 
     while len(unpaired) >= 2:
         p = unpaired.pop(0)
-        if require_member_of is not None and p not in require_member_of:
+        if effective_required is not None and p not in effective_required:
             break
         p_elo = ladder.get_elo(p)
         # Pick the unplayed opponent with the closest current Elo
         best_idx: Optional[int] = None
         best_diff: Optional[float] = None
         for idx, q in enumerate(unpaired):
+            if p in fixed and q in fixed:
+                continue
             if played_counts.get(_pair_key(p, q), 0) > 0:
                 continue
             diff = abs(p_elo - ladder.get_elo(q))
@@ -614,6 +637,12 @@ class OfflineTournament:
         self._restored_ordered_player_ids = [
             str(pid) for pid in state.get('ordered_player_ids', [])
         ]
+        if not self.fixed_anchor_elos and isinstance(state.get('fixed_anchor_elos'), dict):
+            self.fixed_anchor_elos = {
+                str(k): float(v) for k, v in state['fixed_anchor_elos'].items()
+            }
+            if state.get('benchmark_pool_source') and not self.benchmark_pool_source:
+                self.benchmark_pool_source = str(state['benchmark_pool_source'])
         logging.info(
             f'[Tournament] Resumed state from {self.state_path} '
             f'({len(self.ladder.matches)} prior match(es), '
@@ -625,7 +654,7 @@ class OfflineTournament:
         return True
 
     def _save_state(self) -> None:
-        payload = {
+        payload: Dict[str, Any] = {
             'version': 1,
             'mode': self.mode,
             'games_per_pair': self.games_per_pair,
@@ -640,7 +669,17 @@ class OfflineTournament:
             'timestamp': time.time(),
             'ladder': self.ladder.to_dict(),
         }
+        if self.fixed_anchor_elos:
+            payload['fixed_anchor_elos'] = dict(self.fixed_anchor_elos)
+            payload['benchmark_pool_source'] = self.benchmark_pool_source
         atomic_json_save(payload, self.state_path)
+
+    def _active_fixed_player_ids(self) -> Set[str]:
+        """Return participant IDs whose Elo ratings are locked by ``fixed_anchor_elos``."""
+        if not self.fixed_anchor_elos:
+            return set()
+        fixed = {pid for pid in self._ordered_player_ids if pid in self.fixed_anchor_elos}
+        return fixed if len(fixed) >= 2 else set()
 
     def _run_pair(
         self,
@@ -697,21 +736,27 @@ class OfflineTournament:
         match_index = len(self.ladder.matches)
 
         try:
+            fixed_ids = self._active_fixed_player_ids()
             if len(self._ordered_player_ids) < 2:
                 logging.warning('[Tournament] Fewer than 2 participants; nothing to play.')
             elif self.mode == 'round_robin':
                 played = _played_pair_counts(self.ladder)
-                pairs = plan_round_robin_pairs(self._ordered_player_ids, played)
+                pairs = plan_round_robin_pairs(
+                    self._ordered_player_ids, played, fixed_player_ids=fixed_ids
+                )
                 for a, b in pairs:
                     match_index += 1
                     self._run_pair(a, b, match_index=match_index)
                     matches_played_now += 1
             else:
-                # Round 1: chronological connectivity chain (skips already-played pairs)
+                # Round 1: chronological connectivity chain (skips already-played & fixed-vs-fixed pairs)
                 if not self._chain_completed:
                     played = _played_pair_counts(self.ladder)
                     chain_pairs = plan_ladder_initial_pairs(
-                        self._ordered_player_ids, self.ladder.anchor_id, played
+                        self._ordered_player_ids,
+                        self.ladder.anchor_id,
+                        played,
+                        fixed_player_ids=fixed_ids,
                     )
                     for a, b in chain_pairs:
                         match_index += 1
@@ -737,7 +782,7 @@ class OfflineTournament:
                         a, b = self._pending_swiss_pairs[0]
                         remaining = self._pending_swiss_pairs[1:]
                         played_now = _played_pair_counts(self.ladder)
-                        if played_now.get(_pair_key(a, b), 0) > 0:
+                        if (a in fixed_ids and b in fixed_ids) or played_now.get(_pair_key(a, b), 0) > 0:
                             self._pending_swiss_pairs = remaining
                             if not self._pending_swiss_pairs:
                                 _complete_pending_round_state()
@@ -763,7 +808,10 @@ class OfflineTournament:
                 while self._completed_swiss_rounds < target_swiss_rounds:
                     played = _played_pair_counts(self.ladder)
                     swiss_pairs = plan_swiss_round_pairs(
-                        self.ladder, self._ordered_player_ids, played
+                        self.ladder,
+                        self._ordered_player_ids,
+                        played,
+                        fixed_player_ids=fixed_ids,
                     )
                     if not swiss_pairs:
                         break
@@ -780,6 +828,7 @@ class OfflineTournament:
                         self._ordered_player_ids,
                         played,
                         require_member_of=self._catchup_player_ids,
+                        fixed_player_ids=fixed_ids,
                     )
                     if not catchup_pairs:
                         self._catchup_rounds_remaining = 0

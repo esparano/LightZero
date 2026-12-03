@@ -1442,3 +1442,171 @@ def test_galcon_arena_bot_passes_exact_elapsed_tick_to_sim():
         (1, 2, 20),
         (2, 3, 20),
     ]
+
+
+@pytest.mark.unittest
+def test_offline_tournament_skips_locked_fixed_vs_fixed_bot_pairs(tmp_path):
+    """When fixed_anchor_elos locks multiple bots, OfflineTournament must never schedule
+    redundant fixed-vs-fixed bot matches in round_robin, ladder Round 1, or Swiss rounds,
+    and locked bots must remain available to rate checkpoints instead of pairing with each other.
+    """
+    from lzero.entry.async_split.elo_anchors import apply_fixed_anchors_to_ladder
+    from lzero.entry.async_split.tournament import (
+        plan_ladder_initial_pairs,
+        plan_round_robin_pairs,
+        plan_swiss_round_pairs,
+    )
+    from lzero.worker.elo_rating import EloLadder, PlayerEntry
+    from lzero.worker.head_to_head import MatchSummary
+
+    fixed_map = {
+        'bot:random': 0.0,
+        'bot:expand': 284.0,
+        'bot:sparky': 638.0,
+        'bot:waffleopt': 835.0,
+        'bot:wafflenn': 930.0,
+        'bot:hivemind': 985.0,
+    }
+    fixed_set = set(fixed_map.keys())
+    ordered_ids = [*fixed_map.keys(), 'iter_100', 'iter_200']
+
+    # 1. Round-robin planner: C(6,2)=15 fixed-vs-fixed pairs skipped; 6*2 + 1 = 13 pairs kept
+    rr_pairs = plan_round_robin_pairs(ordered_ids, {}, fixed_player_ids=fixed_set)
+    assert len(rr_pairs) == 13
+    assert all(not (a in fixed_set and b in fixed_set) for a, b in rr_pairs)
+
+    # 2. Ladder Round 1 chain planner: skips all 5 fixed-vs-fixed chain links; keeps bridge + ckpt chain
+    chain_pairs = plan_ladder_initial_pairs(
+        ordered_ids, anchor_id='bot:random', played_counts={}, fixed_player_ids=fixed_set
+    )
+    assert chain_pairs == [('bot:hivemind', 'iter_100'), ('iter_100', 'iter_200')]
+
+    # 3. Swiss planner: fixed bots never pair with each other and stay available for checkpoints
+    lad = EloLadder(anchor_bots=('random', 'expand', 'sparky', 'waffleopt', 'wafflenn', 'hivemind'))
+    for ckpt_id in ('iter_100', 'iter_200'):
+        lad.register_player(PlayerEntry(player_id=ckpt_id, kind='checkpoint', active=True))
+    lad.record_match('iter_100', 'bot:hivemind', wins_a=2, draws=0, losses_a=8)
+    lad.record_match('iter_200', 'iter_100', wins_a=7, draws=0, losses_a=3)
+    apply_fixed_anchors_to_ladder(lad, fixed_map)
+    played = {tuple(sorted(('bot:hivemind', 'iter_100'))): 1, tuple(sorted(('iter_100', 'iter_200'))): 1}
+
+    swiss_pairs = plan_swiss_round_pairs(lad, ordered_ids, played, fixed_player_ids=fixed_set)
+    assert len(swiss_pairs) == 2  # one match per free checkpoint
+    assert all(not (a in fixed_set and b in fixed_set) for a, b in swiss_pairs)
+    # iter_200 (~920 Elo) should get paired with bot:hivemind or bot:wafflenn (not stolen by another bot)
+    paired_with_200 = next(b if a == 'iter_200' else a for a, b in swiss_pairs if 'iter_200' in (a, b))
+    assert paired_with_200 in ('bot:hivemind', 'bot:wafflenn', 'bot:waffleopt')
+
+    # Catch-up Swiss round targeting a newly added fixed bot also never pairs it with another fixed bot
+    catchup_pairs = plan_swiss_round_pairs(
+        lad, ordered_ids, played, require_member_of={'bot:wafflenn'}, fixed_player_ids=fixed_set
+    )
+    assert len(catchup_pairs) == 1
+    assert all(not (a in fixed_set and b in fixed_set) for a, b in catchup_pairs)
+
+    # 4. End-to-end OfflineTournament in both round_robin and ladder modes (stubbed play_match)
+    cfg_pair = _make_tiny_galcon_async_cfg()
+    cfg_pair[0].policy.device = 'cpu'
+    compiled = compile_config(
+        copy.deepcopy(cfg_pair[0]),
+        seed=0,
+        env=None,
+        auto=True,
+        create_cfg=copy.deepcopy(cfg_pair[1]),
+        save_cfg=False,
+    )
+    policy = create_policy(copy.deepcopy(compiled.policy), model=None, enable_field=['learn', 'eval'])
+    ckpt_dir = tmp_path / 'ckpts'
+    ckpt_dir.mkdir(parents=True)
+    for idx, it in enumerate((100, 200)):
+        _save_dummy_ckpt(policy, ckpt_dir / f'iteration_{it}.pth.tar', train_iter=it, perturb=0.02 * idx)
+    specs = discover_checkpoints_in_dir(ckpt_dir)
+
+    def _stub_play_match(player_a, player_b, num_games, seed):
+        return MatchSummary(
+            player_a=player_a.player_id,
+            player_b=player_b.player_id,
+            wins_a=num_games // 2,
+            draws=0,
+            losses_a=num_games - num_games // 2,
+            p1_wins=num_games // 2,
+            p2_wins=num_games - num_games // 2,
+            total_steps=20,
+            elapsed_sec=0.001,
+            map_seeds=[1] * num_games,
+        )
+
+    tourn_fixed = {
+        'bot:random': 0.0,
+        'bot:expand': 284.0,
+        'bot:sparky': 638.0,
+        'bot:waffleopt': 835.0,
+    }
+    tourn_fixed_set = set(tourn_fixed.keys())
+
+    # Round-robin: 4 bots + 2 ckpts -> only 4*2 + 1 = 9 matches (NOT C(6,2)=15)
+    t_rr = OfflineTournament(
+        default_input_cfg=cfg_pair,
+        checkpoints=specs,
+        output_dir=tmp_path / 'rr_fixed',
+        anchor_bots='random,expand,sparky,waffleopt',
+        games_per_pair=2,
+        mode='round_robin',
+        device='cpu',
+        env_num=1,
+        benchmark_pool='none',
+        fixed_anchor_elos=tourn_fixed,
+    )
+    try:
+        t_rr.runner.play_match = _stub_play_match
+        res_rr = t_rr.run()
+        assert res_rr['matches_played'] == 9
+        for m in t_rr.ladder.matches:
+            assert not (m.player_a in tourn_fixed_set and m.player_b in tourn_fixed_set)
+    finally:
+        t_rr.close()
+
+    # Ladder mode (4 rounds): zero fixed-vs-fixed matches across Round 1 + all Swiss rounds,
+    # and fixed_anchor_elos persists cleanly across --resume.
+    ladder_out = tmp_path / 'ladder_fixed'
+    t_lad = OfflineTournament(
+        default_input_cfg=cfg_pair,
+        checkpoints=specs,
+        output_dir=ladder_out,
+        anchor_bots='random,expand,sparky,waffleopt',
+        games_per_pair=2,
+        mode='ladder',
+        num_rounds=4,
+        device='cpu',
+        env_num=1,
+        benchmark_pool='none',
+        fixed_anchor_elos=tourn_fixed,
+    )
+    try:
+        t_lad.runner.play_match = _stub_play_match
+        res_lad = t_lad.run()
+        assert res_lad['matches_played'] > 0
+        for m in t_lad.ladder.matches:
+            assert not (m.player_a in tourn_fixed_set and m.player_b in tourn_fixed_set)
+        assert t_lad.ladder.get_elo('bot:waffleopt') == pytest.approx(835.0, abs=1e-6)
+    finally:
+        t_lad.close()
+
+    t_lad_resume = OfflineTournament(
+        default_input_cfg=cfg_pair,
+        checkpoints=specs,
+        output_dir=ladder_out,
+        anchor_bots='random,expand,sparky,waffleopt',
+        games_per_pair=2,
+        mode='ladder',
+        num_rounds=4,
+        device='cpu',
+        env_num=1,
+        benchmark_pool='none',
+        resume=True,
+    )
+    try:
+        assert t_lad_resume.fixed_anchor_elos == tourn_fixed
+        assert t_lad_resume.ladder.get_elo('bot:waffleopt') == pytest.approx(835.0, abs=1e-6)
+    finally:
+        t_lad_resume.close()
