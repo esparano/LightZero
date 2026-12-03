@@ -1319,6 +1319,61 @@ class TestGalconEnv:
 
         env.close()
 
+    def test_deepcopy_clones_cpp_sim_state_and_isolates_original(self) -> None:
+        """Verify deepcopy clones C++ SimState bit-identically (preserving G2 per-unit turn/stuck state
+        and lazy fleet units) without mutating or coupling to the original env.
+        """
+        import copy
+
+        cfg = EasyDict(self.cfg)
+        cfg.update(dict(
+            num_planets=8,
+            map_seed=7,
+            max_episode_steps=40,
+            enable_fleet_redirection=False,
+            use_cpp_sim=True,
+            battle_mode='self_play_mode',
+        ))
+        env = GalconEnv(cfg)
+        env.reset()
+
+        rng = np.random.RandomState(123)
+        for _ in range(7):
+            legal = env.legal_actions
+            non_pass = [a for a in legal if a != env.pass_action]
+            act = int(non_pass[rng.randint(len(non_pass))]) if non_pass else env.pass_action
+            ts = env.step(act)
+            assert not ts.done
+
+        assert env.fleets
+        assert env._cpp_sim is not None
+        assert env._cpp_units_materialized is False
+
+        env_copy = copy.deepcopy(env)
+        # Original env must remain untouched (lazy units not forced to materialize)
+        assert env._cpp_units_materialized is False
+        assert env_copy._cpp_sim is not None
+        assert env_copy._cpp_sim is not env._cpp_sim
+        assert all(fl._cpp_env is env_copy for fl in env_copy.fleets)
+
+        # Multi-step trajectories must stay bit-exact across G2 turn-escalation & stuck-jitter ticks
+        for _ in range(6):
+            ts_orig = env.step(env.pass_action)
+            ts_copy = env_copy.step(env_copy.pass_action)
+            assert np.array_equal(ts_orig.obs['action_mask'], ts_copy.obs['action_mask'])
+            assert np.array_equal(ts_orig.obs['observation'], ts_copy.obs['observation'])
+            if ts_orig.done:
+                break
+
+        # Materializing units and closing env_copy must not corrupt env
+        if env_copy.fleets:
+            _ = env_copy.fleets[0].units
+            assert env._cpp_units_materialized is False
+        env_copy.close()
+        ts_after = env.step(env.pass_action)
+        assert ts_after.obs['observation'].shape == env._observation_shape
+        env.close()
+
     def test_g2_stuck_jitter_turn_rate_and_fleet_r(self) -> None:
         """Verify G2 stuck-unit jitter escapes tight <12px gaps, G2 turn rate (pi/32*40 = 3.927 rad/s),
         and G2 fleet_r = ((max_x - min_x) + (max_y - min_y)) / 5.0 with C++/Python bit-exact parity.

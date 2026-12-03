@@ -2696,6 +2696,11 @@ class GalconEnv(BaseEnv):
         cls = self.__class__
         result = cls.__new__(cls)
         memo[id(self)] = result
+
+        cloned_sim: Optional[EnvCppSimHandle] = None
+        if self.use_cpp_sim and self._cpp_sim is not None and self._sync_cpp_sim():
+            cloned_sim = self._cpp_sim.clone()
+
         skip_keys = {
             '_cpp_sim',
             '_cpp_p_snap',
@@ -2708,18 +2713,59 @@ class GalconEnv(BaseEnv):
             '_ptr_cpp_bucket_lowers',
             '_ptr_cpp_bucket_uppers',
         }
+        if cloned_sim is not None:
+            skip_keys.add('planets')
+            skip_keys.add('fleets')
+            result.planets = copy.deepcopy(self.planets, memo)
+            copied_fleets: List[Fleet] = []
+            for fl in self.fleets:
+                fl_copy = Fleet(
+                    id=fl.id,
+                    owner=fl.owner,
+                    ships=fl.ships,
+                    x=fl.x,
+                    y=fl.y,
+                    source=fl.source,
+                    target=fl.target,
+                    radius=fl.radius,
+                    num_units=fl.num_units,
+                    units=copy.deepcopy(fl._units, memo) if fl._units is not None else None,
+                    unit_headings=(
+                        copy.deepcopy(fl._unit_headings, memo)
+                        if fl._unit_headings is not None
+                        else None
+                    ),
+                )
+                if fl._cpp_env is self:
+                    fl_copy._cpp_env = result
+                    fl_copy._cpp_gen = fl._cpp_gen
+                memo[id(fl)] = fl_copy
+                copied_fleets.append(fl_copy)
+            result.fleets = copied_fleets
+
         for k, v in self.__dict__.items():
             if k in skip_keys:
                 continue
             setattr(result, k, copy.deepcopy(v, memo))
-        result._cpp_sim = None
-        result._cpp_gen = 0
-        result._cpp_units_materialized = False
-        result._cpp_cfg_sig = None
-        result._cpp_planets_sorted = []
-        result._cpp_pid_to_idx = {}
-        result._cpp_p_snap = []
-        result._cpp_f_snap = []
+
+        if cloned_sim is not None:
+            result._cpp_sim = cloned_sim
+            result._cpp_gen = self._cpp_gen
+            result._cpp_units_materialized = self._cpp_units_materialized
+            result._cpp_cfg_sig = self._cpp_cfg_sig
+            result._cpp_planets_sorted = [memo[id(p)] for p in self._cpp_planets_sorted]
+            result._cpp_pid_to_idx = dict(self._cpp_pid_to_idx)
+            result._cpp_p_snap = [(memo[id(s[0])],) + s[1:] for s in self._cpp_p_snap]
+            result._cpp_f_snap = [(memo[id(s[0])],) + s[1:] for s in self._cpp_f_snap]
+        else:
+            result._cpp_sim = None
+            result._cpp_gen = 0
+            result._cpp_units_materialized = False
+            result._cpp_cfg_sig = None
+            result._cpp_planets_sorted = []
+            result._cpp_pid_to_idx = {}
+            result._cpp_p_snap = []
+            result._cpp_f_snap = []
         result._init_cpp_bucket_buffers()
         return result
 
