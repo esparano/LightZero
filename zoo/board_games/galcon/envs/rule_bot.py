@@ -77,10 +77,11 @@ def default_galcon_anchor_bots(include_all: bool = False, env_cfg=None):
 
     Always puts ``'random'`` first so ``bot:random`` remains the 0.0 Elo origin.
     When ``env_cfg`` matches a canonical ladder in ``galcon-bot-arena/ladders/`` and
-    ``include_all=False``, inherits the exact calibrated playable bot roster from that
-    canonical ladder so LightZero never overrides or drops bots calibrated in
-    ``galcon-bot-arena``. When ``include_all=True`` (or no ladder matches), returns all
-    registered bots in ``galcon_bot_arena.bots.list_bots()`` except ``'pass'``.
+    ``include_all=False``, inherits the curated playable bot roster from that canonical
+    ladder (``canon.playable_bot_names(curate=True)``) so LightZero stays synced with
+    ``galcon-bot-arena``'s deduplicated ladder by default. When ``include_all=True`` (or
+    no ladder matches), returns all registered bots in ``galcon_bot_arena.bots.list_bots()``
+    except ``'pass'``.
     """
     map_seed = env_cfg.get('map_seed', None) if isinstance(env_cfg, dict) else getattr(env_cfg, 'map_seed', None)
     has_fixed_map_seed = map_seed is not None and int(map_seed) >= 0

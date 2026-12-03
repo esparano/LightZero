@@ -1323,6 +1323,10 @@ def test_canonical_arena_ladder_auto_resolution_and_map_seed_guard(tmp_path, mon
     expected_bots = canon.playable_bot_names(include_pass=False, include_mcts=True)
     assert default_galcon_anchor_bots(include_all=False, env_cfg=env_cfg_6p) == expected_bots
     assert _parse_anchor_bots('auto', env_cfg=env_cfg_6p) == expected_bots
+    assert expected_bots == ['random', 'expand', 'sparky', 'waffleopt', 'wafflenn', 'hivemind']
+    assert 'wafflenn_main' not in expected_bots
+    assert 'waffle' not in expected_bots
+    assert 'sparkyn' not in expected_bots
 
     # Fixed single-map config (map_seed >= 0) must NOT silently lock random-map arena Elos.
     env_cfg_1map = dict(env_cfg_6p, map_seed=2)
