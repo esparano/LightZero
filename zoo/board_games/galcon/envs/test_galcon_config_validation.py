@@ -83,3 +83,25 @@ class TestGalconConfigValidation:
     def test_all_galcon_configs_default_zero_policy_entropy_weight(self, module_path):
         mod = importlib.import_module(module_path)
         assert float(mod.main_config.policy.policy_entropy_weight) == 0.0
+
+    @pytest.mark.parametrize(
+        'module_path',
+        [
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE_1map',
+            'zoo.board_games.galcon.config.galcon_sez_bot_mode_config',
+        ],
+    )
+    def test_all_galcon_configs_match_7bucket_56ch_observation(self, module_path):
+        mod = importlib.import_module(module_path)
+        cfg = mod.main_config
+        assert len(GalconEnv.LANDING_BUCKETS) == 7
+        expected_c = (
+            GalconEnv.PLANET_CHANNEL_COUNT
+            + 2 * (int(cfg.env.fleet_top_k) + 1) * GalconEnv.FLEET_FEATURE_COUNT
+            + len(GalconEnv.LANDING_BUCKETS) * GalconEnv.LANDING_FEATURE_COUNT_PER_BUCKET
+        )
+        assert expected_c == 56
+        assert int(cfg.policy.model.image_channel) == expected_c
+        assert int(cfg.policy.model.observation_shape[0]) == expected_c

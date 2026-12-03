@@ -110,9 +110,9 @@ galcon_sez_config = dict(
     policy=dict(
         model=dict(
             model_type='conv',
-            # Currently 40 channels (fleet_top_k=1 with fleet redirecting temporarily disabled)
-            observation_shape=(40, grid_height, grid_width),
-            image_channel=40,
+            # 56 channels: 8 planet + 20 fleet (fleet_top_k=1) + 28 landing schedule (7 buckets * 4)
+            observation_shape=(56, grid_height, grid_width),
+            image_channel=56,
             # Only the most recent frame is passed to the NN
             frame_stack_num=1,
             action_space_size=grid_width * grid_height * grid_width * grid_height + 1,

@@ -7,7 +7,17 @@ from lzero.mcts.buffer.game_segment import GameSegment
 from zoo.board_games.galcon.envs.galcon_env import GalconEnv
 
 
-def _create_mock_galcon_segment(grid_h=4, grid_w=4, channels=60, num_steps=5):
+def _default_galcon_channels(fleet_top_k=3):
+    return (
+        GalconEnv.PLANET_CHANNEL_COUNT
+        + 2 * (fleet_top_k + 1) * GalconEnv.FLEET_FEATURE_COUNT
+        + len(GalconEnv.LANDING_BUCKETS) * GalconEnv.LANDING_FEATURE_COUNT_PER_BUCKET
+    )
+
+
+def _create_mock_galcon_segment(grid_h=4, grid_w=4, channels=None, num_steps=5):
+    if channels is None:
+        channels = _default_galcon_channels(fleet_top_k=3)
     action_space_size = grid_w * grid_h * grid_w * grid_h + 1
     config = EasyDict(dict(
         num_unroll_steps=2,

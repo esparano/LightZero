@@ -49,8 +49,9 @@ def _make_tiny_galcon_cfg():
     cfg.policy.lstm_horizon_len = 2
     cfg.policy.replay_buffer_size = 200
     cfg.policy.target_update_freq = 2
-    cfg.policy.model.observation_shape = (40, 4, 4)
-    cfg.policy.model.image_channel = 40
+    obs_channels = _base_main_cfg.policy.model.image_channel
+    cfg.policy.model.observation_shape = (obs_channels, 4, 4)
+    cfg.policy.model.image_channel = obs_channels
     cfg.policy.model.action_space_size = 4 * 4 * 4 * 4 + 1
     cfg.policy.model.num_of_sampled_actions = 4
     cfg.policy.model.num_res_blocks = 1

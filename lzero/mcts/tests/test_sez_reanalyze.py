@@ -54,8 +54,9 @@ def _build_tiny_galcon_setup(
     mc.policy.policy_target_type = policy_target_type
     mc.policy.symmetric_augment_x = symmetric_augment
     mc.policy.symmetric_augment_y = symmetric_augment
-    mc.policy.model.observation_shape = (40, 4, 4)
-    mc.policy.model.image_channel = 40
+    obs_channels = _galcon_main_cfg.policy.model.image_channel
+    mc.policy.model.observation_shape = (obs_channels, 4, 4)
+    mc.policy.model.image_channel = obs_channels
     mc.policy.model.action_space_size = 4 * 4 * 4 * 4 + 1
     mc.policy.model.num_of_sampled_actions = 4
     mc.policy.model.num_res_blocks = 1

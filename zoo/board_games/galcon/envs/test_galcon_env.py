@@ -169,7 +169,7 @@ class TestGalconEnv:
                     assert dist >= min_dist - 1e-5, f"Planets {i} and {j} overlap or are too close! dist={dist}, min_dist={min_dist}"
 
     def _create_dummy_symmetry_segment(self, enable_fleet_redirection: bool = False):
-        # fleet_top_k=1 -> C = 8 (planets) + 2*(1+1)*5 (fleets) + len(LANDING_BUCKETS)*4 (landings) = 40
+        # fleet_top_k=1 -> C = 8 (planets) + 2*(1+1)*5 (fleets) + len(LANDING_BUCKETS)*4 (landings) = 56
         C = (
             GalconEnv.PLANET_CHANNEL_COUNT
             + 2 * (1 + 1) * GalconEnv.FLEET_FEATURE_COUNT
@@ -227,7 +227,12 @@ class TestGalconEnv:
         segment = self._create_dummy_symmetry_segment()
         reflected = GalconEnv.reflect_game_segment(segment, reflect_x=True, reflect_y=False)
 
-        assert reflected.obs_segment.shape == (1, 40, 4, 4)
+        expected_c = (
+            GalconEnv.PLANET_CHANNEL_COUNT
+            + 2 * (1 + 1) * GalconEnv.FLEET_FEATURE_COUNT
+            + len(GalconEnv.LANDING_BUCKETS) * GalconEnv.LANDING_FEATURE_COUNT_PER_BUCKET
+        )
+        assert reflected.obs_segment.shape == (1, expected_c, 4, 4)
         ref_obs = reflected.obs_segment[0]
         # Planet (x=1, y=2) -> X-flip: x' = 4-1-1 = 2, y' = 2
         assert ref_obs[2, 2, 2] == 0.5
@@ -257,7 +262,12 @@ class TestGalconEnv:
         segment = self._create_dummy_symmetry_segment()
         reflected = GalconEnv.reflect_game_segment(segment, reflect_x=False, reflect_y=True)
 
-        assert reflected.obs_segment.shape == (1, 40, 4, 4)
+        expected_c = (
+            GalconEnv.PLANET_CHANNEL_COUNT
+            + 2 * (1 + 1) * GalconEnv.FLEET_FEATURE_COUNT
+            + len(GalconEnv.LANDING_BUCKETS) * GalconEnv.LANDING_FEATURE_COUNT_PER_BUCKET
+        )
+        assert reflected.obs_segment.shape == (1, expected_c, 4, 4)
         ref_obs = reflected.obs_segment[0]
         # Planet (x=1, y=2) -> Y-flip: x' = 1, y' = 4-1-2 = 1
         assert ref_obs[2, 1, 1] == 0.5
@@ -287,7 +297,12 @@ class TestGalconEnv:
         segment = self._create_dummy_symmetry_segment()
         reflected = GalconEnv.reflect_game_segment(segment, reflect_x=True, reflect_y=True)
 
-        assert reflected.obs_segment.shape == (1, 40, 4, 4)
+        expected_c = (
+            GalconEnv.PLANET_CHANNEL_COUNT
+            + 2 * (1 + 1) * GalconEnv.FLEET_FEATURE_COUNT
+            + len(GalconEnv.LANDING_BUCKETS) * GalconEnv.LANDING_FEATURE_COUNT_PER_BUCKET
+        )
+        assert reflected.obs_segment.shape == (1, expected_c, 4, 4)
         ref_obs = reflected.obs_segment[0]
         # Planet (x=1, y=2) -> XY-flip: x' = 2, y' = 1
         assert ref_obs[2, 1, 2] == 0.5
