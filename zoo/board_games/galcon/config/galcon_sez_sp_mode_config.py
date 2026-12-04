@@ -131,11 +131,15 @@ galcon_sez_config = dict(
             reward_head_hidden_channels=[256],
             value_head_hidden_channels=[256],
             policy_head_hidden_channels=[512],
-            # "start, stop, step" format where stop is EXCLUSIVE -> bins [-1, 0, +1]
+            # Scalar [-1, 1] tanh value/reward heads trained with direct MSE (avoids 3-atom Atari h(x) distortion)
+            categorical_distribution=False,
+            scalar_value_tanh=True,
+            # "start, stop, step" format where stop is EXCLUSIVE -> bins [-1, 0, +1] (used only if categorical_distribution=True)
             reward_support_range=(-1., 2., 1.),
             value_support_range=(-1., 2., 1.),
             discrete_action_encoding_type='spatial_planes',
             reward_head_type='pooled_mlp',
+            value_head_type='pooled_mlp',
             norm_type='GN',
             # Reduce huge action space into a lower dimensional embedding space
             embed_actions= True,

@@ -118,3 +118,19 @@ class TestGalconConfigValidation:
     def test_all_galcon_configs_default_no_ssl(self, module_path):
         mod = importlib.import_module(module_path)
         assert mod.main_config.policy.model.self_supervised_learning_loss is False
+
+    @pytest.mark.parametrize(
+        'module_path',
+        [
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE',
+            'zoo.board_games.galcon.config.galcon_sez_sp_mode_config_SIMPLE_1map',
+            'zoo.board_games.galcon.config.galcon_sez_bot_mode_config',
+        ],
+    )
+    def test_all_galcon_configs_default_pooled_value_and_scalar_tanh(self, module_path):
+        mod = importlib.import_module(module_path)
+        model_cfg = mod.main_config.policy.model
+        assert model_cfg.value_head_type == 'pooled_mlp'
+        assert model_cfg.categorical_distribution is False
+        assert model_cfg.scalar_value_tanh is True
