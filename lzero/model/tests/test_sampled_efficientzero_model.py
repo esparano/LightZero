@@ -831,3 +831,123 @@ class TestSpatialPlanesAndPooledRewardHead:
             got = compiled_fn(model, obs, acts)
         for r, g in zip(ref, got):
             torch.testing.assert_close(g, r, atol=3e-3, rtol=1e-2)
+
+
+class TestPooledValueHead:
+    """Unit tests for spatially-equivariant pooled_mlp value head in PredictionNetwork."""
+
+    @staticmethod
+    def _make_model(
+        value_head_type: str = 'pooled_mlp',
+        last_linear_layer_init_zero: bool = False,
+        norm_type: str = 'GN',
+    ):
+        return SampledEfficientZeroModel(
+            observation_shape=(56, 8, 8),
+            action_space_size=4097,
+            continuous_action_space=False,
+            num_of_sampled_actions=8,
+            num_res_blocks=3,
+            num_channels=16,
+            reward_head_channels=8,
+            value_head_channels=8,
+            policy_head_channels=16,
+            reward_head_hidden_channels=[64],
+            value_head_hidden_channels=[64],
+            policy_head_hidden_channels=[128],
+            reward_support_range=(-1.0, 2.0, 1.0),
+            value_support_range=(-1.0, 2.0, 1.0),
+            categorical_distribution=True,
+            self_supervised_learning_loss=False,
+            downsample=False,
+            lstm_hidden_size=32,
+            discrete_action_encoding_type='spatial_planes',
+            norm_type=norm_type,
+            policy_head_type='factored_spatial',
+            policy_head_embed_dim=32,
+            reward_head_type='pooled_mlp',
+            value_head_type=value_head_type,
+            last_linear_layer_init_zero=last_linear_layer_init_zero,
+        )
+
+    def test_param_savings_and_validation(self):
+        m_flat = self._make_model(value_head_type='flatten')
+        m_pool = self._make_model(value_head_type='pooled_mlp')
+        flat_val_params = sum(p.numel() for p in m_flat.prediction_network.fc_value_head.parameters())
+        pool_val_params = sum(p.numel() for p in m_pool.prediction_network.fc_value_head.parameters())
+        # Flatten input is 8*8*8=512 -> 64; pooled input is 2*8=16 -> 64 (diff = 496*64 = 31,744 params)
+        assert flat_val_params - pool_val_params == (512 - 16) * 64
+        assert pool_val_params < 2000
+
+        with pytest.raises(ValueError, match="Unsupported value_head_type"):
+            self._make_model(value_head_type='invalid')
+
+    def test_exact_4x_reflection_invariance_end_to_end(self):
+        torch.manual_seed(21)
+        model = self._make_model(value_head_type='pooled_mlp', last_linear_layer_init_zero=False, norm_type='GN').eval()
+
+        with torch.no_grad():
+            for m in model.modules():
+                if isinstance(m, torch.nn.Conv2d) and m.weight.shape[-2:] == (3, 3):
+                    w = m.weight
+                    m.weight.copy_(0.25 * (w + torch.flip(w, [-1]) + torch.flip(w, [-2]) + torch.flip(w, [-2, -1])))
+
+        obs = torch.randn(3, 56, 8, 8)
+        src_coords = [(None, None), (1, 2), (0, 7)]
+        dst_coords = [(None, None), (6, 5), (4, 1)]
+
+        def encode_act(sx, sy, dx, dy):
+            if sx is None:
+                return 0
+            return 1 + (sy * 8 + sx) * 64 + (dy * 8 + dx)
+
+        acts = torch.tensor([encode_act(*s, *d) for s, d in zip(src_coords, dst_coords)], dtype=torch.long)
+
+        with torch.no_grad():
+            init_out = model.initial_inference(obs)
+            dyn_out = model.recurrent_inference(init_out.latent_state, init_out.reward_hidden_state, acts)
+            # Confirm non-trivial value outputs so invariance check isn't vacuously 0 == 0
+            assert init_out.value.abs().max().item() > 1e-3
+            assert dyn_out.value.abs().max().item() > 1e-3
+
+            for dims, flip_fn in [
+                ([-1], lambda sx, sy, dx, dy: (None if sx is None else 7 - sx, sy, None if dx is None else 7 - dx, dy)),
+                ([-2], lambda sx, sy, dx, dy: (sx, None if sy is None else 7 - sy, dx, None if dy is None else 7 - dy)),
+                ([-2, -1], lambda sx, sy, dx, dy: (None if sx is None else 7 - sx, None if sy is None else 7 - sy, None if dx is None else 7 - dx, None if dy is None else 7 - dy)),
+            ]:
+                obs_f = torch.flip(obs, dims=dims)
+                acts_f = torch.tensor(
+                    [encode_act(*flip_fn(*s, *d)) for s, d in zip(src_coords, dst_coords)],
+                    dtype=torch.long,
+                )
+                init_f = model.initial_inference(obs_f)
+                dyn_f = model.recurrent_inference(init_f.latent_state, init_f.reward_hidden_state, acts_f)
+                torch.testing.assert_close(init_f.value, init_out.value, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(dyn_f.value, dyn_out.value, atol=1e-5, rtol=1e-5)
+
+        # Verify gradients flow cleanly
+        model.train()
+        out = model.initial_inference(obs)
+        out.value.sum().backward()
+        assert model.prediction_network.conv1x1_value.weight.grad is not None
+        assert model.prediction_network.conv1x1_value.weight.grad.abs().sum().item() > 0.0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for torch.compile reduce-overhead parity")
+    def test_cuda_compile_parity(self):
+        torch.manual_seed(23)
+        model = self._make_model(value_head_type='pooled_mlp', last_linear_layer_init_zero=False, norm_type='GN').cuda().eval()
+        obs = torch.randn(8, 56, 8, 8, device='cuda')
+        acts = torch.tensor([0, 1, 631, 4096, 128, 0, 2048, 3000], dtype=torch.long, device='cuda')
+
+        def step_fn(m, x, a):
+            out0 = m.initial_inference(x)
+            out1 = m.recurrent_inference(out0.latent_state, out0.reward_hidden_state, a)
+            return out0.value, out1.latent_state, out1.value, out1.value_prefix, out1.policy_logits
+
+        compiled_fn = torch.compile(step_fn, mode='reduce-overhead')
+        with torch.no_grad():
+            ref = step_fn(model, obs, acts)
+            _ = compiled_fn(model, obs, acts)
+            got = compiled_fn(model, obs, acts)
+        for r, g in zip(ref, got):
+            torch.testing.assert_close(g, r, atol=3e-3, rtol=1e-2)

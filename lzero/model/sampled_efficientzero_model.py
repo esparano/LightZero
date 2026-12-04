@@ -58,6 +58,7 @@ class SampledEfficientZeroModel(nn.Module):
             policy_head_embed_dim: int = 32,
             policy_head_pass_hidden_channels: Optional[SequenceType] = None,
             reward_head_type: str = 'lstm',
+            value_head_type: str = 'flatten',
             *args,
             **kwargs,
     ):
@@ -161,6 +162,11 @@ class SampledEfficientZeroModel(nn.Module):
         self.discrete_action_encoding_type = discrete_action_encoding_type
         self.spatial_action_num_layers = 0
         self.reward_head_type = reward_head_type
+        if value_head_type not in ('flatten', 'pooled_mlp'):
+            raise ValueError(
+                f"Unsupported value_head_type={value_head_type!r}; expected one of ('flatten', 'pooled_mlp')."
+            )
+        self.value_head_type = value_head_type
         if self.continuous_action_space:
             self.action_encoding_dim = action_space_size
         else:
@@ -287,6 +293,7 @@ class SampledEfficientZeroModel(nn.Module):
             policy_head_type=self.policy_head_type,
             policy_head_embed_dim=self.policy_head_embed_dim,
             policy_head_pass_hidden_channels=self.policy_head_pass_hidden_channels,
+            value_head_type=self.value_head_type,
         )
 
         if self.self_supervised_learning_loss:
@@ -772,6 +779,7 @@ class PredictionNetwork(nn.Module):
             policy_head_type: str = 'flat',
             policy_head_embed_dim: int = 32,
             policy_head_pass_hidden_channels: Optional[SequenceType] = None,
+            value_head_type: str = 'flatten',
     ):
         """
         Overview:
@@ -817,6 +825,11 @@ class PredictionNetwork(nn.Module):
                 f"Unsupported policy_head_type='{policy_head_type}'. "
                 f"Expected one of ('flat', 'factored_spatial')."
             )
+        if value_head_type not in ('flatten', 'pooled_mlp'):
+            raise ValueError(
+                f"Unsupported value_head_type='{value_head_type}'. "
+                f"Expected one of ('flatten', 'pooled_mlp')."
+            )
         self.continuous_action_space = continuous_action_space
         self.flatten_input_size_for_value_head = flatten_input_size_for_value_head
         self.flatten_input_size_for_policy_head = flatten_input_size_for_policy_head
@@ -828,6 +841,7 @@ class PredictionNetwork(nn.Module):
         self.policy_head_type = policy_head_type
         self.policy_head_embed_dim = policy_head_embed_dim
         self.policy_head_pass_hidden_channels = policy_head_pass_hidden_channels
+        self.value_head_type = value_head_type
 
         self.resblocks = nn.ModuleList(
             [
@@ -864,8 +878,12 @@ class PredictionNetwork(nn.Module):
             self.norm_value = nn.GroupNorm(1, value_head_channels)
             self.norm_policy = nn.GroupNorm(1, policy_head_channels)
 
+        value_mlp_in_channels = (
+            2 * value_head_channels if self.value_head_type == 'pooled_mlp'
+            else self.flatten_input_size_for_value_head
+        )
         self.fc_value_head = MLP(
-            in_channels=self.flatten_input_size_for_value_head,
+            in_channels=value_mlp_in_channels,
             hidden_channels=value_head_hidden_channels[0],
             out_channels=output_support_size,
             layer_num=len(value_head_hidden_channels) + 1,
@@ -957,7 +975,10 @@ class PredictionNetwork(nn.Module):
         policy = self.norm_policy(policy)
         policy = self.activation(policy)
 
-        value = value.reshape(-1, self.flatten_input_size_for_value_head)
+        if self.value_head_type == 'pooled_mlp':
+            value = torch.cat([value.mean(dim=(-2, -1)), value.amax(dim=(-2, -1))], dim=-1)
+        else:
+            value = value.reshape(-1, self.flatten_input_size_for_value_head)
         value = self.fc_value_head(value)
 
         # sampled related core code

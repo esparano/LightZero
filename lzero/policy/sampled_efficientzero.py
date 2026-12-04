@@ -132,6 +132,8 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             discrete_action_encoding_type='one_hot',
             # (str) Dynamics reward-prefix head architecture. Options are ['lstm', 'pooled_mlp']. Default to 'lstm'.
             reward_head_type='lstm',
+            # (str) Prediction value head architecture. Options are ['flatten', 'pooled_mlp']. Default to 'flatten'.
+            value_head_type='flatten',
             # (bool) whether to use res connection in dynamics.
             res_connection_in_dynamics=True,
             # (str) The type of normalization in MuZero model. Options are ['BN', 'LN']. Default to 'LN'.
