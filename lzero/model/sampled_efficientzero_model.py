@@ -37,6 +37,7 @@ class SampledEfficientZeroModel(nn.Module):
             pred_out: int = 1024,
             self_supervised_learning_loss: bool = True,
             categorical_distribution: bool = True,
+            scalar_value_tanh: bool = False,
             activation: Optional[nn.Module] = nn.GELU(approximate='tanh'),
             last_linear_layer_init_zero: bool = True,
             state_norm: bool = True,
@@ -146,6 +147,8 @@ class SampledEfficientZeroModel(nn.Module):
             # to be compatible with LightZero model/policy, transform to shape: [C, W, H]
             observation_shape = [1, observation_shape, 1]
         self.categorical_distribution = categorical_distribution
+        self.scalar_value_tanh = bool(scalar_value_tanh)
+        self.scalar_output_tanh = (not self.categorical_distribution) and self.scalar_value_tanh
         if self.categorical_distribution:
             self.reward_support_size = len(torch.arange(*reward_support_range))
             self.value_support_size = len(torch.arange(*value_support_range))
@@ -268,6 +271,7 @@ class SampledEfficientZeroModel(nn.Module):
             embed_actions=use_embed_actions,
             embedded_action_dim=embedded_action_dim,
             reward_head_type=self.reward_head_type,
+            scalar_output_tanh=self.scalar_output_tanh,
         )
 
         self.prediction_network = PredictionNetwork(
@@ -294,6 +298,7 @@ class SampledEfficientZeroModel(nn.Module):
             policy_head_embed_dim=self.policy_head_embed_dim,
             policy_head_pass_hidden_channels=self.policy_head_pass_hidden_channels,
             value_head_type=self.value_head_type,
+            scalar_output_tanh=self.scalar_output_tanh,
         )
 
         if self.self_supervised_learning_loss:
@@ -780,6 +785,7 @@ class PredictionNetwork(nn.Module):
             policy_head_embed_dim: int = 32,
             policy_head_pass_hidden_channels: Optional[SequenceType] = None,
             value_head_type: str = 'flatten',
+            scalar_output_tanh: bool = False,
     ):
         """
         Overview:
@@ -842,6 +848,7 @@ class PredictionNetwork(nn.Module):
         self.policy_head_embed_dim = policy_head_embed_dim
         self.policy_head_pass_hidden_channels = policy_head_pass_hidden_channels
         self.value_head_type = value_head_type
+        self.scalar_output_tanh = bool(scalar_output_tanh)
 
         self.resblocks = nn.ModuleList(
             [
@@ -980,6 +987,8 @@ class PredictionNetwork(nn.Module):
         else:
             value = value.reshape(-1, self.flatten_input_size_for_value_head)
         value = self.fc_value_head(value)
+        if self.scalar_output_tanh:
+            value = torch.tanh(value)
 
         # sampled related core code
         if self.policy_head_type == 'factored_spatial':

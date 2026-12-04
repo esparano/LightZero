@@ -3,6 +3,7 @@ from typing import List, Dict, Any, Tuple, Union
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import torch.optim as optim
 from ding.model import model_wrap
 from ding.torch_utils import to_tensor
@@ -110,6 +111,9 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             action_space_size=6,
             # (bool) Whether to use discrete support to represent categorical distribution for value/reward/value_prefix.
             categorical_distribution=True,
+            # (bool) When ``categorical_distribution=False``, apply ``tanh`` to scalar value/reward heads and train
+            # directly in [-1, 1] with MSE (bypassing Atari ``scalar_transform``). Default False preserves unbounded scalar h/h^-1.
+            scalar_value_tanh=False,
             # (int) the image channel in image observation.
             image_channel=1,
             # (int) The number of frames to stack together.
@@ -326,6 +330,13 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         else:
             raise ValueError("model type {} is not supported".format(self._cfg.model.model_type))
 
+    def _use_scalar_transform(self) -> bool:
+        """Whether value/reward targets & predictions use MuZero's Atari h/h^-1 scalar transform."""
+        return bool(
+            self._cfg.model.categorical_distribution
+            or not self._cfg.model.get('scalar_value_tanh', False)
+        )
+
     def _init_scalar_transforms(self) -> None:
         """
         Overview:
@@ -342,13 +353,22 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             return
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
-        assert self.value_support.size == self._model.value_support_size          # if these assertions fails, somebody introduced...
-        assert self.reward_support.size == self._model.reward_support_size        # ...incoherence between policy and model
+        if self._cfg.model.categorical_distribution:
+            assert self.value_support.size == self._model.value_support_size      # if these assertions fail, somebody introduced...
+            assert self.reward_support.size == self._model.reward_support_size    # ...incoherence between policy and model
+        else:
+            assert self._model.value_support_size == 1, f'Expected value_support_size==1, got {self._model.value_support_size}'
+            assert self._model.reward_support_size == 1, f'Expected reward_support_size==1, got {self._model.reward_support_size}'
+        use_scalar_transform = self._use_scalar_transform()
         self.value_inverse_scalar_transform_handle = InverseScalarTransform(
-            self.value_support, self._cfg.model.categorical_distribution
+            self.value_support,
+            self._cfg.model.categorical_distribution,
+            use_scalar_transform=use_scalar_transform,
         )
         self.reward_inverse_scalar_transform_handle = InverseScalarTransform(
-            self.reward_support, self._cfg.model.categorical_distribution
+            self.reward_support,
+            self._cfg.model.categorical_distribution,
+            use_scalar_transform=use_scalar_transform,
         )
 
     def _init_learn(self) -> None:
@@ -463,10 +483,16 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         target_value_prefix = target_value_prefix.view(self._cfg.batch_size, -1)
         target_value = target_value.view(self._cfg.batch_size, -1)
 
-        transformed_target_value_prefix = scalar_transform(target_value_prefix)
-        transformed_target_value = scalar_transform(target_value)
-        target_value_prefix_categorical = phi_transform(self.reward_support, transformed_target_value_prefix)
-        target_value_categorical = phi_transform(self.value_support, transformed_target_value)
+        if self._use_scalar_transform():
+            transformed_target_value_prefix = scalar_transform(target_value_prefix)
+            transformed_target_value = scalar_transform(target_value)
+        else:
+            transformed_target_value_prefix = target_value_prefix
+            transformed_target_value = target_value
+
+        if self._cfg.model.categorical_distribution:
+            target_value_prefix_categorical = phi_transform(self.reward_support, transformed_target_value_prefix)
+            target_value_categorical = phi_transform(self.value_support, transformed_target_value)
 
         network_output = self._learn_model.initial_inference(obs_batch)
         latent_state, value_prefix, reward_hidden_state, value, policy_logits = ez_network_output_unpack(
@@ -487,7 +513,10 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
 
         value_priority_tensor = L1Loss(reduction='none')(original_value.squeeze(-1), target_value[:, 0]).detach() + 1e-6
 
-        value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
+        if self._cfg.model.categorical_distribution:
+            value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
+        else:
+            value_loss = F.mse_loss(value.squeeze(-1), transformed_target_value[:, 0], reduction='none')
         policy_loss = torch.zeros(self._cfg.batch_size, device=device)
         policy_entropy_loss = torch.zeros(self._cfg.batch_size, device=device)
         policy_entropy_sum = torch.zeros((), device=device)
@@ -560,10 +589,18 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             target_policy_entropy_sum = target_policy_entropy_sum + step_target_policy_entropy.detach() * step_valid_count
             valid_policy_step_count = valid_policy_step_count + step_valid_count
 
-            value_loss = value_loss + cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
-            value_prefix_loss = value_prefix_loss + cross_entropy_loss(
-                value_prefix, target_value_prefix_categorical[:, step_k]
-            )
+            if self._cfg.model.categorical_distribution:
+                value_loss = value_loss + cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
+                value_prefix_loss = value_prefix_loss + cross_entropy_loss(
+                    value_prefix, target_value_prefix_categorical[:, step_k]
+                )
+            else:
+                value_loss = value_loss + F.mse_loss(
+                    value.squeeze(-1), transformed_target_value[:, step_k + 1], reduction='none'
+                )
+                value_prefix_loss = value_prefix_loss + F.mse_loss(
+                    value_prefix.squeeze(-1), transformed_target_value_prefix[:, step_k], reduction='none'
+                )
 
             if (step_k + 1) % self._cfg.lstm_horizon_len == 0:
                 reward_hidden_state = (
@@ -822,14 +859,20 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
                 'policy_action0_prob': action0_prob,
             }
 
-        # ``scalar_transform`` to transform the original value to the scaled value,
-        # i.e. h(.) function in paper https://arxiv.org/pdf/1805.11593.pdf.
-        transformed_target_value_prefix = scalar_transform(target_value_prefix)
-        transformed_target_value = scalar_transform(target_value)
-        # transform a scalar to its categorical_distribution. After this transformation, each scalar is
-        # represented as the linear combination of its two adjacent supports.
-        target_value_prefix_categorical = phi_transform(self.reward_support, transformed_target_value_prefix)
-        target_value_categorical = phi_transform(self.value_support, transformed_target_value)
+        if self._use_scalar_transform():
+            # ``scalar_transform`` to transform the original value to the scaled value,
+            # i.e. h(.) function in paper https://arxiv.org/pdf/1805.11593.pdf.
+            transformed_target_value_prefix = scalar_transform(target_value_prefix)
+            transformed_target_value = scalar_transform(target_value)
+        else:
+            transformed_target_value_prefix = target_value_prefix
+            transformed_target_value = target_value
+
+        if self._cfg.model.categorical_distribution:
+            # transform a scalar to its categorical_distribution. After this transformation, each scalar is
+            # represented as the linear combination of its two adjacent supports.
+            target_value_prefix_categorical = phi_transform(self.reward_support, transformed_target_value_prefix)
+            target_value_categorical = phi_transform(self.value_support, transformed_target_value)
 
         # ==============================================================
         # the core initial_inference in SampledEfficientZero policy.
@@ -853,7 +896,10 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
         # ==============================================================
         # calculate policy and value loss for the first step.
         # ==============================================================
-        value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
+        if self._cfg.model.categorical_distribution:
+            value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
+        else:
+            value_loss = F.mse_loss(value.squeeze(-1), transformed_target_value[:, 0], reduction='none')
 
         policy_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
         policy_entropy_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
@@ -969,8 +1015,14 @@ class SampledEfficientZeroPolicy(MuZeroPolicy):
             ).detach() * step_valid_count
             valid_policy_step_count = valid_policy_step_count + step_valid_count
 
-            value_loss += cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
-            value_prefix_loss += cross_entropy_loss(value_prefix, target_value_prefix_categorical[:, step_k])
+            if self._cfg.model.categorical_distribution:
+                value_loss += cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
+                value_prefix_loss += cross_entropy_loss(value_prefix, target_value_prefix_categorical[:, step_k])
+            else:
+                value_loss += F.mse_loss(value.squeeze(-1), transformed_target_value[:, step_k + 1], reduction='none')
+                value_prefix_loss += F.mse_loss(
+                    value_prefix.squeeze(-1), transformed_target_value_prefix[:, step_k], reduction='none'
+                )
 
             # reset hidden states every ``lstm_horizon_len`` unroll steps.
             if (step_k + 1) % self._cfg.lstm_horizon_len == 0:

@@ -838,3 +838,227 @@ class TestSampledEfficientZeroPolicyLearn:
         assert logits.grad[0, 1].item() < -0.24
         assert logits.grad[0, 2].item() < -0.74
 
+
+from lzero.model.sampled_efficientzero_model import SampledEfficientZeroModel
+
+
+class TestScalarValueTanhMode:
+    """Tests for scalar [-1, 1] tanh value/reward mode (categorical_distribution=False)."""
+
+    @pytest.mark.parametrize("value_head_type", ["flatten", "pooled_mlp"])
+    def test_scalar_tanh_model_bounds_and_identity_inverse_transform(self, value_head_type):
+        from lzero.policy import DiscreteSupport, InverseScalarTransform, inverse_scalar_transform
+
+        torch.manual_seed(0)
+        model = SampledEfficientZeroModel(
+            observation_shape=(4, 4, 4),
+            action_space_size=257,
+            num_res_blocks=1,
+            num_channels=8,
+            reward_head_channels=4,
+            value_head_channels=4,
+            policy_head_channels=4,
+            reward_head_hidden_channels=[16],
+            value_head_hidden_channels=[16],
+            policy_head_hidden_channels=[16],
+            categorical_distribution=False,
+            scalar_value_tanh=True,
+            value_support_range=(-1.0, 2.0, 1.0),
+            reward_support_range=(-1.0, 2.0, 1.0),
+            discrete_action_encoding_type='spatial_planes',
+            reward_head_type='pooled_mlp',
+            value_head_type=value_head_type,
+            norm_type='GN',
+            downsample=False,
+            self_supervised_learning_loss=False,
+            last_linear_layer_init_zero=True,
+        )
+        assert model.value_support_size == 1
+        assert model.reward_support_size == 1
+        assert model.scalar_output_tanh is True
+
+        obs = torch.randn(3, 4, 4, 4)
+        init_out = model.initial_inference(obs)
+        assert init_out.value.shape == (3, 1)
+        # Zero-initialized last layer -> tanh(0) == 0.0
+        assert torch.allclose(init_out.value, torch.zeros_like(init_out.value), atol=1e-6)
+
+        # Push large weights through value & reward heads and verify strict (-1, 1) tanh bounds
+        with torch.no_grad():
+            for p in model.prediction_network.fc_value_head.parameters():
+                p.fill_(5.0)
+            for p in model.dynamics_network.fc_reward_head.parameters():
+                p.fill_(-5.0)
+
+        init_out_big = model.initial_inference(obs)
+        rec_out_big = model.recurrent_inference(
+            init_out_big.latent_state,
+            init_out_big.reward_hidden_state,
+            torch.zeros(3, dtype=torch.long),
+        )
+        assert rec_out_big.value.shape == (3, 1)
+        assert rec_out_big.value_prefix.shape == (3, 1)
+        assert (init_out_big.value.abs() <= 1.0).all()
+        assert (rec_out_big.value.abs() <= 1.0).all()
+        assert (rec_out_big.value_prefix.abs() <= 1.0).all()
+        assert init_out_big.value.max().item() > 0.99
+        assert rec_out_big.value_prefix.min().item() < -0.99
+
+        # InverseScalarTransform with use_scalar_transform=False must be exact identity
+        # (must NOT apply Atari h^-1 which maps 1.0 -> ~3.0).
+        support = DiscreteSupport(-1.0, 2.0, 1.0)
+        handle = InverseScalarTransform(support, categorical_distribution=False, use_scalar_transform=False)
+        sample_vals = torch.tensor([[-0.95], [0.0], [0.95]], dtype=torch.float32)
+        assert torch.allclose(handle(sample_vals), sample_vals, atol=1e-6)
+        assert torch.allclose(
+            inverse_scalar_transform(sample_vals, support, categorical_distribution=False, use_scalar_transform=False),
+            sample_vals,
+            atol=1e-6,
+        )
+
+    @pytest.mark.parametrize("value_head_type", ["flatten", "pooled_mlp"])
+    def test_scalar_tanh_learn_step_exact_mse_and_gradients(self, value_head_type):
+        torch.manual_seed(123)
+        np.random.seed(123)
+        cfg = _make_test_policy_and_buffer_cfg(grid_h=4, grid_w=4, channels=8, num_sampled_actions=6)
+        cfg.cuda = False
+        cfg.device = 'cpu'
+        cfg.compile_mode = None
+        cfg.model.categorical_distribution = False
+        cfg.model.scalar_value_tanh = True
+        cfg.model.norm_type = 'GN'
+        cfg.model.discrete_action_encoding_type = 'spatial_planes'
+        cfg.model.reward_head_type = 'pooled_mlp'
+        cfg.model.value_head_type = value_head_type
+        cfg.model.self_supervised_learning_loss = False
+        # Deliberately keep 3-atom ranges in config to verify _init_scalar_transforms ignores them
+        cfg.model.value_support_range = (-1.0, 2.0, 1.0)
+        cfg.model.reward_support_range = (-1.0, 2.0, 1.0)
+        cfg.batch_size = 4
+        cfg.num_unroll_steps = 2
+
+        policy = SampledEfficientZeroPolicy(cfg)
+        policy._init_learn()
+        assert policy._use_scalar_transform() is False
+        assert policy.value_inverse_scalar_transform_handle.use_scalar_transform is False
+        assert policy.reward_inverse_scalar_transform_handle.use_scalar_transform is False
+
+        B, U, C, H, W = cfg.batch_size, cfg.num_unroll_steps, 8, 4, 4
+        A = cfg.model.action_space_size
+        M = cfg.model.num_of_sampled_actions
+        obs = np.random.randn(B, (U + 1) * C, H, W).astype(np.float32)
+        actions = np.random.randint(0, A, size=(B, U)).astype(np.int64)
+        rsa = np.random.randint(0, A, size=(B, U + 1, M, 1)).astype(np.int64)
+        mask = np.ones((B, U + 1), dtype=np.float32)
+        indices = np.arange(B, dtype=np.int64)
+        weights = np.ones((B,), dtype=np.float32)
+        make_time = np.zeros((B,), dtype=np.float32)
+        target_vp = np.array([[0.0, 1.0], [0.0, -1.0], [0.5, 0.5], [-0.5, 0.0]], dtype=np.float32)
+        target_v = np.array([[1.0, 0.99, 0.98], [-1.0, -0.99, -0.98], [0.5, 0.4, 0.3], [-0.2, 0.0, 0.2]], dtype=np.float32)
+        target_p = np.full((B, U + 1, M), 1.0 / M, dtype=np.float32)
+        data = ((obs, actions, rsa, mask, indices, weights, make_time), (target_vp, target_v, target_p))
+
+        # At init, tanh(0) == 0.0 for all value & value_prefix outputs, so exact MSE sum is known analytically:
+        expected_v_mse = float(np.mean(np.sum(target_v ** 2, axis=1)))
+        expected_vp_mse = float(np.mean(np.sum(target_vp ** 2, axis=1)))
+
+        info = policy._forward_learn(data)
+
+        assert np.isclose(info['value_loss'], expected_v_mse, atol=1e-5), (
+            f"Expected direct [-1,1] MSE {expected_v_mse}, got {info['value_loss']}"
+        )
+        assert np.isclose(info['value_prefix_loss'], expected_vp_mse, atol=1e-5), (
+            f"Expected direct [-1,1] reward MSE {expected_vp_mse}, got {info['value_prefix_loss']}"
+        )
+        assert np.isfinite(info['total_loss'])
+
+        # Verify non-zero gradients flowed into both value and reward heads
+        val_grad_norm = sum(
+            p.grad.abs().sum().item()
+            for p in policy._learn_model.prediction_network.fc_value_head.parameters()
+            if p.grad is not None
+        )
+        rew_grad_norm = sum(
+            p.grad.abs().sum().item()
+            for p in policy._learn_model.dynamics_network.fc_reward_head.parameters()
+            if p.grad is not None
+        )
+        assert val_grad_norm > 0.0
+        assert rew_grad_norm > 0.0
+
+    def test_scalar_unbounded_mse_uses_scalar_transform(self):
+        from lzero.policy import scalar_transform
+
+        torch.manual_seed(7)
+        cfg = _make_test_policy_and_buffer_cfg(grid_h=4, grid_w=4, channels=8, num_sampled_actions=6)
+        cfg.cuda = False
+        cfg.device = 'cpu'
+        cfg.compile_mode = None
+        cfg.model.categorical_distribution = False
+        cfg.model.scalar_value_tanh = False
+        cfg.model.norm_type = 'GN'
+        cfg.model.discrete_action_encoding_type = 'spatial_planes'
+        cfg.model.reward_head_type = 'pooled_mlp'
+        cfg.model.self_supervised_learning_loss = False
+        cfg.batch_size = 2
+        cfg.num_unroll_steps = 1
+
+        policy = SampledEfficientZeroPolicy(cfg)
+        policy._init_learn()
+        assert policy._use_scalar_transform() is True
+        assert policy._learn_model.scalar_output_tanh is False
+        assert policy.value_inverse_scalar_transform_handle.use_scalar_transform is True
+
+        B, U, C, H, W = 2, 1, 8, 4, 4
+        A = cfg.model.action_space_size
+        M = cfg.model.num_of_sampled_actions
+        obs = np.random.randn(B, (U + 1) * C, H, W).astype(np.float32)
+        actions = np.zeros((B, U), dtype=np.int64)
+        rsa = np.zeros((B, U + 1, M, 1), dtype=np.int64)
+        mask = np.ones((B, U + 1), dtype=np.float32)
+        target_vp = np.array([[4.0], [-4.0]], dtype=np.float32)
+        target_v = np.array([[9.0, 4.0], [-9.0, -4.0]], dtype=np.float32)
+        target_p = np.full((B, U + 1, M), 1.0 / M, dtype=np.float32)
+        data = (
+            (obs, actions, rsa, mask, np.arange(B), np.ones(B, dtype=np.float32), np.zeros(B, dtype=np.float32)),
+            (target_vp, target_v, target_p),
+        )
+        info = policy._forward_learn(data)
+        expected_v_mse = float(
+            (scalar_transform(torch.from_numpy(target_v)) ** 2).sum(dim=1).mean().item()
+        )
+        assert np.isclose(info['value_loss'], expected_v_mse, atol=1e-5)
+
+    @pytest.mark.parametrize("mcts_ctree", [True, False])
+    def test_scalar_tanh_collect_and_eval_mcts(self, mcts_ctree):
+        torch.manual_seed(0)
+        np.random.seed(0)
+        cfg = _make_test_policy_and_buffer_cfg(grid_h=2, grid_w=2, channels=4, num_sampled_actions=4)
+        cfg.cuda = False
+        cfg.device = 'cpu'
+        cfg.mcts_ctree = mcts_ctree
+        cfg.num_simulations = 4
+        cfg.model.categorical_distribution = False
+        cfg.model.scalar_value_tanh = True
+        cfg.model.norm_type = 'GN'
+        cfg.model.discrete_action_encoding_type = 'spatial_planes'
+        cfg.model.reward_head_type = 'pooled_mlp'
+        cfg.model.value_head_type = 'pooled_mlp'
+        cfg.model.self_supervised_learning_loss = False
+
+        policy = SampledEfficientZeroPolicy(cfg)
+        policy._init_collect()
+        policy._init_eval()
+
+        obs = torch.randn(2, 4, 2, 2)
+        masks = [np.ones(cfg.model.action_space_size, dtype=np.int8) for _ in range(2)]
+
+        col_out = policy._forward_collect(obs, action_mask=masks, temperature=1.0, to_play=[1, 2])
+        eval_out = policy._forward_eval(obs, action_mask=masks, to_play=[1, 2])
+        for env_id in (0, 1):
+            assert 0 <= int(col_out[env_id]['action']) < cfg.model.action_space_size
+            assert 0 <= int(eval_out[env_id]['action']) < cfg.model.action_space_size
+            assert -1.0 <= float(col_out[env_id]['searched_value']) <= 1.0
+            assert -1.0 <= float(np.asarray(col_out[env_id]['predicted_value']).reshape(-1)[0]) <= 1.0
+            assert -1.0 <= float(eval_out[env_id]['searched_value']) <= 1.0
+            assert -1.0 <= float(np.asarray(eval_out[env_id]['predicted_value']).reshape(-1)[0]) <= 1.0

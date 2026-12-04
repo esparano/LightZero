@@ -74,8 +74,15 @@ class SampledEfficientZeroMCTSPtree(object):
         self._cfg = default_config
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
-        self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
-        self.reward_inverse_scalar_transform_handle = InverseScalarTransform(self.reward_support, self._cfg.model.categorical_distribution)
+        use_scalar_transform = bool(
+            self._cfg.model.categorical_distribution or not self._cfg.model.get('scalar_value_tanh', False)
+        )
+        self.value_inverse_scalar_transform_handle = InverseScalarTransform(
+            self.value_support, self._cfg.model.categorical_distribution, use_scalar_transform=use_scalar_transform
+        )
+        self.reward_inverse_scalar_transform_handle = InverseScalarTransform(
+            self.reward_support, self._cfg.model.categorical_distribution, use_scalar_transform=use_scalar_transform
+        )
 
     @classmethod
     def roots(

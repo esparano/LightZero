@@ -34,7 +34,8 @@ def inverse_scalar_transform(
         logits: torch.Tensor,
         scalar_support: DiscreteSupport,
         epsilon: float = 0.001,
-        categorical_distribution: bool = True
+        categorical_distribution: bool = True,
+        use_scalar_transform: bool = True,
 ) -> torch.Tensor:
     """
     Overview:
@@ -52,6 +53,9 @@ def inverse_scalar_transform(
         value = (value_support * value_probs).sum(1, keepdim=True)
     else:
         value = logits
+
+    if not use_scalar_transform:
+        return value
 
     # h^(-1)(.) function
     output = torch.sign(value) * (
@@ -74,10 +78,12 @@ class InverseScalarTransform:
     def __init__(
             self,
             scalar_support: DiscreteSupport,
-            categorical_distribution: bool = True
+            categorical_distribution: bool = True,
+            use_scalar_transform: bool = True,
     ) -> None:
         self.value_support = scalar_support.arange
         self.categorical_distribution = categorical_distribution
+        self.use_scalar_transform = use_scalar_transform
 
     def __call__(self, logits: torch.Tensor, epsilon: float = 0.001) -> torch.Tensor:
         if self.categorical_distribution:
@@ -97,6 +103,8 @@ class InverseScalarTransform:
                 value = value.squeeze(0)  # [1, 1] -> [1]
         else:
             value = logits
+        if not self.use_scalar_transform:
+            return value
         tmp = ((torch.sqrt(1 + 4 * epsilon * (torch.abs(value) + 1 + epsilon)) - 1) / (2 * epsilon))
         # t * t is faster than t ** 2
         output = torch.sign(value) * (tmp * tmp - 1)

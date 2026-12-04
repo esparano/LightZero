@@ -447,6 +447,7 @@ class DynamicsNetwork(nn.Module):
         embed_actions: bool = False,
         embedded_action_dim: int = 16,
         reward_head_type: str = 'lstm',
+        scalar_output_tanh: bool = False,
     ):
         """
         Overview:
@@ -546,6 +547,7 @@ class DynamicsNetwork(nn.Module):
         if reward_head_type not in ('lstm', 'pooled_mlp'):
             raise ValueError(f"Unsupported reward_head_type: {reward_head_type!r}. Must be 'lstm' or 'pooled_mlp'.")
         self.reward_head_type = reward_head_type
+        self.scalar_output_tanh = bool(scalar_output_tanh)
 
         if self.reward_head_type == 'lstm':
             self.lstm = nn.LSTM(input_size=self.flatten_input_size_for_reward_head, hidden_size=self.lstm_hidden_size)
@@ -694,5 +696,8 @@ class DynamicsNetwork(nn.Module):
             value_prefix = self.norm_value_prefix(value_prefix)
             value_prefix = self.activation(value_prefix)
             value_prefix = self.fc_reward_head(value_prefix)
+
+        if self.scalar_output_tanh:
+            value_prefix = torch.tanh(value_prefix)
 
         return next_latent_state, next_reward_hidden_state, value_prefix

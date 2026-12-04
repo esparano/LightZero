@@ -507,6 +507,10 @@ class SampledEfficientZeroGameBuffer(EfficientZeroGameBuffer):
                                     m_output.value,
                                     self.value_support,
                                     categorical_distribution=self._cfg.model.categorical_distribution,
+                                    use_scalar_transform=bool(
+                                        self._cfg.model.categorical_distribution
+                                        or not self._cfg.model.get('scalar_value_tanh', False)
+                                    ),
                                 ),
                                 m_output.policy_logits
                             ]
@@ -594,6 +598,10 @@ class SampledEfficientZeroGameBuffer(EfficientZeroGameBuffer):
                                     m_output.value,
                                     self.value_support,
                                     categorical_distribution=self._cfg.model.categorical_distribution,
+                                    use_scalar_transform=bool(
+                                        self._cfg.model.categorical_distribution
+                                        or not self._cfg.model.get('scalar_value_tanh', False)
+                                    ),
                                 )
                             ]
                         )
@@ -867,6 +875,10 @@ class SampledEfficientZeroGameBuffer(EfficientZeroGameBuffer):
                                     m_output.value,
                                     self.value_support,
                                     categorical_distribution=self._cfg.model.categorical_distribution,
+                                    use_scalar_transform=bool(
+                                        self._cfg.model.categorical_distribution
+                                        or not self._cfg.model.get('scalar_value_tanh', False)
+                                    ),
                                 ),
                                 m_output.policy_logits
                             ]
